@@ -1,0 +1,80 @@
+{
+  "name": "sec-checks",
+  "bucket": "sec-checks",
+  "preset": "javascript",
+  "env": "production",
+  "prefix": "20261202135414",
+  "rotate-prefix": true,
+  "not-first-run": true,
+  "function": [
+    {
+      "id": 111870,
+      "name": "sec-checks-api",
+      "file": "",
+      "args": "azion/args.json",
+      "instance-id": 65434,
+      "instance-name": "",
+      "cache-id": 0
+    }
+  ],
+  "application": {
+    "id": 1796226728,
+    "name": "sec-checks"
+  },
+  "domain": {
+    "id": 0,
+    "name": "__DEFAULT__",
+    "domain_name": "",
+    "url": ""
+  },
+  "rt-purge": {
+    "purge_on_publish": true
+  },
+  "origin": null,
+  "rules-engine": {
+    "created": false,
+    "rules": [
+      {
+        "id": 1559297,
+        "name": "API",
+        "phase": "request"
+      },
+      {
+        "id": 1559298,
+        "name": "Static assets",
+        "phase": "request"
+      },
+      {
+        "id": 1559299,
+        "name": "Page routes",
+        "phase": "request"
+      }
+    ]
+  },
+  "cache-settings": [
+    {
+      "id": 396854,
+      "name": "sec-checks"
+    }
+  ],
+  "workloads": {
+    "id": 1796228614,
+    "name": "sec-checks",
+    "domains": [
+      "sec-check.azion.app"
+    ],
+    "url": "https://wjv6wsvlng4.map.azionedge.net",
+    "deployment_id": [
+      {
+        "id": 365092,
+        "name": "sec-checks-production"
+      }
+    ]
+  },
+  "connectors": [
+    {
+      "id": 239611,
+      "name": "sec-checks-site"
+    }
+  ]
+}

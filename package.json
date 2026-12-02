@@ -1,0 +1,14 @@
+{
+  "name": "sec-checks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "azion build",
+    "deploy": "./scripts/deploy.sh"
+  },
+  "devDependencies": {
+    "azion": "^3.1.5"
+  }
+}

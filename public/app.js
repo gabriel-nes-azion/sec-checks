@@ -1,0 +1,566 @@
+import { getAll, getPage } from './api.js'
+import { createScanner, SEVERITIES, workloadDomains } from './checks.js'
+import * as store from './store.js'
+import { buildReport } from './report.js'
+import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon } from './ui.js'
+
+const SCAN_CONCURRENCY = 2
+
+const content = document.getElementById('content')
+const actions = document.getElementById('actions')
+const drawer = document.getElementById('drawer')
+const drawerTitle = document.getElementById('drawer-title')
+const drawerBody = document.getElementById('drawer-body')
+const drawerFooter = document.getElementById('drawer-footer')
+const pageTitle = document.getElementById('page-title')
+const pageDescription = document.getElementById('page-description')
+const LIST_HEADING = { title: pageTitle.textContent, description: pageDescription.textContent }
+const MAX_LOG_LINES = 40
+const PAGE_SIZE = 25
+const SEARCH_DEBOUNCE_MS = 300
+const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '' }
+
+const state = {
+  user: null,
+  known: new Map(),
+  list: { ...EMPTY_LIST },
+  total: null,
+  selected: new Set(),
+  listing: false,
+  running: false,
+  run: null,
+  reportIds: null,
+  drawerId: null,
+  settings: store.loadSettings(),
+}
+
+const toast = (message, severity = 'info') => AzionCommunity.toast(message, { severity })
+const latest = (entry) => entry?.scans?.[entry.scans.length - 1] ?? null
+const previous = (entry) => entry?.scans?.[entry.scans.length - 2] ?? null
+
+function button(label, onClick, variant = 'secondary', extra = {}) {
+  return el('button', { class: `azc-btn azc-btn--${variant} azc-btn--small`, type: 'button', text: label, onClick, ...extra })
+}
+
+function renderSignedOut() {
+  state.user = null
+  setHeading(LIST_HEADING)
+  actions.replaceChildren()
+  closeDrawer()
+  content.replaceChildren(
+    el('div', { class: 'azc-card azc-empty' }, [
+      el('span', { text: 'Sign in with your Azion account to scan its workloads.' }),
+      button('Sign in', () => AzionCommunity.openLogin(), 'primary'),
+    ]),
+  )
+}
+
+function renderActions() {
+  const busy = state.running || state.listing
+  actions.replaceChildren(
+    button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }),
+    button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size }),
+    button(state.listing ? 'Listing workloads…' : busy ? 'Scanning…' : 'Scan all', scanAll, 'primary', { disabled: busy || state.listing || state.total === 0 }),
+  )
+}
+
+function metricCard(label, value, extra) {
+  return el('div', { class: 'azc-card azc-card--compact' }, [el('div', { class: 'metric-label', text: label }), el('div', { class: 'azc-row' }, [el('span', { class: 'azc-metric', text: value }), extra])])
+}
+
+function renderMetrics(saved) {
+  const entries = Object.values(saved.targets).filter((e) => latest(e))
+  const scores = entries.map((e) => latest(e).summary.score)
+  const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
+  const prevScores = entries.map((e) => (previous(e) || latest(e)).summary.score)
+  const prevAvg = prevScores.length ? Math.round(prevScores.reduce((a, b) => a + b, 0) / prevScores.length) : null
+  const sum = (k) => entries.reduce((n, e) => n + latest(e).summary.counts[k], 0)
+  let resolved = 0
+  for (const e of entries) if (previous(e)) resolved += store.diffScans(previous(e), latest(e)).resolved.length
+  return el('div', { class: 'azc-grid metrics' }, [
+    metricCard('Workloads scanned', `${entries.length}/${state.total ?? '—'}`),
+    metricCard('Average score', avg == null ? '—' : String(avg), avg == null ? null : delta(avg, prevAvg)),
+    metricCard('Open critical risks', String(sum('critical'))),
+    metricCard('Open high risks', String(sum('high'))),
+    metricCard('Resolved since previous scan', String(resolved)),
+  ])
+}
+
+function statusCell(w, entry) {
+  const item = state.run?.items.get(w.id)
+  if (item?.status === 'running') return el('span', { class: 'cell-status', 'data-progress': w.id }, [el('span', { class: 'azc-spinner', 'aria-hidden': 'true' }), el('span', { text: item.current || 'Starting' })])
+  if (item?.status === 'queued') return el('span', { class: 'cell-status', 'data-progress': w.id, text: 'Queued' })
+  const last = latest(entry)
+  return el('span', { class: 'cell-status', 'data-progress': w.id, text: last ? formatDate(last.at) : 'Never scanned' })
+}
+
+function remember(list) {
+  return list.map((w) => {
+    const workload = { ...w, name: w.name || `Workload #${w.id}` }
+    state.known.set(workload.id, workload)
+    return workload
+  })
+}
+
+let listToken = 0
+
+async function loadPage(page) {
+  const token = ++listToken
+  const query = state.list.query.trim()
+  state.list = { ...state.list, page, loading: true, error: null }
+  refreshList()
+  try {
+    const qs = new URLSearchParams({ ordering: 'name' })
+    if (query) qs.set('search', query)
+    const { results, count } = await getPage(`/v4/workspace/workloads?${qs}`, page, PAGE_SIZE)
+    if (token !== listToken) return
+    const hasNext = count != null ? page * PAGE_SIZE < count : results.length === PAGE_SIZE
+    state.list = { ...state.list, rows: remember(results), count, hasNext, loading: false, applied: query }
+    if (!query) state.total = count ?? (hasNext ? null : (page - 1) * PAGE_SIZE + results.length)
+  } catch (error) {
+    if (token !== listToken) return
+    state.list = { ...state.list, loading: false, error: error.message }
+  }
+  refreshList()
+}
+
+function refreshList() {
+  if (!state.user || location.hash === '#report') return
+  document.getElementById('workload-list')?.replaceWith(renderWorkloadList())
+  content.querySelector('.metrics')?.replaceWith(renderMetrics(store.loadAll()))
+  renderActions()
+}
+
+function messageRow(children) {
+  return el('tr', {}, el('td', { colspan: 11 }, el('div', { class: 'cell-status' }, children)))
+}
+
+function renderWorkloadList() {
+  const saved = store.loadAll()
+  const { rows, loading, error, page, count, hasNext, applied } = state.list
+  const query = state.list.query.trim()
+  const allSelected = rows.length > 0 && rows.every((w) => state.selected.has(w.id))
+
+  const head = el('tr', {}, [
+    el('th', {}, el('label', { class: 'azc-check' }, [
+      el('input', {
+        type: 'checkbox',
+        'aria-label': 'Select all workloads on this page',
+        checked: allSelected,
+        disabled: !rows.length,
+        onChange: (e) => {
+          for (const w of rows) e.target.checked ? state.selected.add(w.id) : state.selected.delete(w.id)
+          refreshList()
+        },
+      }),
+    ])),
+    ...['Workload', 'Score', 'Change', 'Trend', 'Critical', 'High', 'Medium', 'Low', 'Last scan'].map((h) => el('th', { text: h })),
+  ])
+
+  const body = rows.map((w) => {
+    const entry = saved.targets[w.id]
+    const last = latest(entry)
+    const counts = last?.summary.counts
+    const domains = workloadDomains(w)
+    return el('tr', {}, [
+      el('td', {}, el('label', { class: 'azc-check' }, [
+        el('input', {
+          type: 'checkbox',
+          'aria-label': `Select ${w.name}`,
+          checked: state.selected.has(w.id),
+          onChange: (e) => {
+            e.target.checked ? state.selected.add(w.id) : state.selected.delete(w.id)
+            renderActions()
+          },
+        }),
+      ])),
+      el('td', { class: 'cell-workload' }, el('div', { class: 'cell-workload__row' }, [
+        el('div', { class: 'cell-name' }, [
+          el('button', { type: 'button', text: w.name, onClick: () => openDrawer(w.id) }),
+          el('span', { class: 'azc-meta', text: domains[0] || w.workload_domain || `#${w.id}` }),
+        ]),
+        button('Scan', () => scan([w.id]), 'outlined', { disabled: state.running || state.listing, 'aria-label': `Scan ${w.name}` }),
+      ])),
+      el('td', {}, scoreTag(last?.summary.score)),
+      el('td', {}, delta(last?.summary.score, previous(entry)?.summary.score)),
+      el('td', {}, sparkline((entry?.scans || []).slice(-12).map((s) => s.summary.score))),
+      ...SEVERITIES.map((k) => el('td', { class: 'azc-num', text: counts ? String(counts[k]) : '—' })),
+      el('td', {}, statusCell(w, entry)),
+    ])
+  })
+
+  let tbody = body
+  if (error) tbody = [messageRow([el('span', { text: `Could not load workloads: ${error}` }), button('Retry', () => loadPage(page), 'outlined')])]
+  else if (loading && !rows.length) tbody = [messageRow([el('span', { class: 'azc-spinner', 'aria-hidden': 'true' }), el('span', { text: query ? `Searching "${query}"…` : 'Loading workloads…' })])]
+  else if (!rows.length) tbody = [messageRow(el('span', { text: applied ? `No workload matches "${applied}".` : 'No workloads in this account.' }))]
+
+  const first = (page - 1) * PAGE_SIZE + 1
+  const range = rows.length ? `${first}–${first + rows.length - 1}${count != null ? ` of ${count}` : ''}` : count === 0 ? '0' : `Page ${page}`
+  const pager = el('div', { class: 'pager' }, [
+    el('span', { class: 'azc-meta' }, [range, applied ? ` matching "${applied}"` : '', state.selected.size ? ` · ${state.selected.size} selected` : '']),
+    el('div', { class: 'azc-row' }, [
+      loading && rows.length ? el('span', { class: 'azc-spinner', 'aria-label': 'Loading' }) : null,
+      button('Previous', () => loadPage(page - 1), 'outlined', { disabled: loading || page <= 1 }),
+      button('Next', () => loadPage(page + 1), 'outlined', { disabled: loading || !hasNext }),
+    ]),
+  ])
+
+  return el('div', { id: 'workload-list', class: loading && rows.length ? 'is-loading' : null }, [
+    el('div', { class: 'azc-table-wrap' }, el('table', { class: 'azc-table' }, [el('thead', {}, head), el('tbody', {}, tbody)])),
+    pager,
+  ])
+}
+
+let searchTimer = 0
+
+function renderToolbar() {
+  const search = el('input', {
+    class: 'azc-input',
+    type: 'search',
+    placeholder: 'Search workloads',
+    'aria-label': 'Search workloads',
+    value: state.list.query,
+    onInput: (e) => {
+      state.list.query = e.target.value
+      clearTimeout(searchTimer)
+      searchTimer = setTimeout(() => loadPage(1), SEARCH_DEBOUNCE_MS)
+    },
+  })
+  const probe = el('label', { class: 'azc-check' }, [
+    el('input', {
+      type: 'checkbox',
+      checked: state.settings.external,
+      onChange: (e) => {
+        state.settings.external = e.target.checked
+        store.saveSettings(state.settings)
+      },
+    }),
+    el('span', { text: 'External origin probe' }),
+  ])
+  return el('div', { class: 'toolbar' }, [
+    search,
+    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion.' })]),
+  ])
+}
+
+function setHeading({ title, description }) {
+  pageTitle.textContent = title
+  pageDescription.textContent = description
+}
+
+function render() {
+  if (!state.user) return
+  if (location.hash === '#report') return renderReportView()
+  setHeading(LIST_HEADING)
+  renderActions()
+  content.replaceChildren(renderMetrics(store.loadAll()), renderToolbar(), renderRunPanel() || '', renderWorkloadList())
+  if (state.drawerId != null) renderDrawer()
+}
+
+function stepView(step) {
+  return el('li', { class: 'step' }, [
+    el('div', { class: 'step__head' }, [stateIcon(step.status), el('span', { class: 'step__label', text: step.label }), step.error ? el('span', { class: 'step__error', text: step.error }) : null]),
+    step.logs.length ? el('ul', { class: 'step__log' }, step.logs.map((l) => el('li', { text: l.text }))) : null,
+    step.results.length
+      ? el('ul', { class: 'step__results' }, step.results.map((r) => el('li', { class: 'azc-row' }, [r.status === 'fail' ? severityTag(r.severity) : statusTag(r.status), el('span', { text: `${r.title} · ${r.resource}` })])))
+      : null,
+  ])
+}
+
+function runItemView(id, item) {
+  const open = state.run.expanded.has(id) ? state.run.expanded.get(id) : item.status === 'running'
+  const summary = el('summary', { class: 'run-item__summary' }, [
+    stateIcon(item.status),
+    el('span', { class: 'run-item__name', text: item.name }),
+    item.status === 'done' ? scoreTag(item.score) : null,
+    el('span', { class: 'azc-meta', text: item.status === 'running' ? item.current || 'Starting' : item.status === 'queued' ? 'Queued' : item.status === 'error' ? item.error : `${item.steps.length} steps` }),
+  ])
+  const details = el('details', { class: 'run-item', open }, [summary, item.steps.length ? el('ol', { class: 'steps' }, item.steps.map(stepView)) : null])
+  summary.addEventListener('click', () => state.run.expanded.set(id, !details.open))
+  return details
+}
+
+function renderRunPanel() {
+  const run = state.run
+  if (!run) return null
+  const pct = Math.round((run.finished / run.total) * 100)
+  const running = [...run.items.values()].filter((i) => i.status === 'running').length
+  const status = state.running
+    ? `${run.finished} of ${run.total} workloads finished · ${running} running${run.failed ? ` · ${run.failed} failed` : ''}`
+    : `Finished ${run.total} workload${run.total === 1 ? '' : 's'}${run.failed ? ` · ${run.failed} failed` : ''}`
+  return el('div', { class: 'azc-card azc-card--compact run-panel', id: 'run-panel' }, [
+    el('div', { class: 'run-panel__head' }, [
+      el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [el('span', { class: 'run-panel__title', text: 'Scan progress' }), el('span', { class: 'azc-meta', text: status })]),
+      state.running ? null : button('Dismiss', () => ((state.run = null), render()), 'text'),
+    ]),
+    el('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct }, el('div', { class: 'progress__bar', style: `width: ${pct}%` })),
+    el('div', { class: 'run-items' }, run.order.map((id) => runItemView(id, run.items.get(id)))),
+  ])
+}
+
+let frame = 0
+function refreshProgress() {
+  if (frame) return
+  frame = requestAnimationFrame(() => {
+    frame = 0
+    if (location.hash === '#report') return
+    const panel = document.getElementById('run-panel')
+    const next = renderRunPanel()
+    if (panel && next) panel.replaceWith(next)
+    for (const [id] of state.run?.items || []) {
+      const cell = content.querySelector(`[data-progress="${CSS.escape(String(id))}"]`)
+      const w = state.known.get(id)
+      if (cell && w) cell.replaceWith(statusCell(w, store.targetHistory(id)))
+    }
+  })
+}
+
+function onScanEvent(item, event) {
+  let step = item.steps.find((s) => s.id === event.id)
+  if (!step) {
+    step = { id: event.id, label: event.label, status: 'running', logs: [], results: [] }
+    item.steps.push(step)
+  }
+  if (event.type === 'step') {
+    step.status = event.status
+    if (event.results) step.results = event.results
+    if (event.error) step.error = event.error
+    if (event.status === 'running') item.current = event.label
+  } else if (event.type === 'log') {
+    const line = step.logs.find((l) => l.key === event.key)
+    if (line) line.text = event.text
+    else step.logs = [...step.logs, { key: event.key, text: event.text }].slice(-MAX_LOG_LINES)
+  }
+  refreshProgress()
+}
+
+async function scanAll() {
+  if (state.running || state.listing) return
+  state.listing = true
+  renderActions()
+  let all
+  try {
+    all = remember(await getAll('/v4/workspace/workloads?ordering=name'))
+    state.total = all.length
+  } catch (error) {
+    toast(`Could not list workloads: ${error.message}`, 'danger')
+  } finally {
+    state.listing = false
+    renderActions()
+  }
+  if (all?.length) await scan(all.map((w) => w.id))
+}
+
+async function scan(ids) {
+  if (state.running || !ids.length) return
+  const targets = ids.map((id) => state.known.get(id)).filter(Boolean)
+  state.running = true
+  state.run = {
+    total: targets.length,
+    finished: 0,
+    failed: 0,
+    order: targets.map((w) => w.id),
+    items: new Map(targets.map((w) => [w.id, { name: w.name, status: 'queued', steps: [], current: '' }])),
+    expanded: new Map(),
+  }
+  if (location.hash === '#report') location.hash = ''
+  render()
+  document.getElementById('run-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const scanner = createScanner({ external: state.settings.external })
+  const queue = [...targets]
+
+  async function worker() {
+    while (queue.length) {
+      const w = queue.shift()
+      const item = state.run.items.get(w.id)
+      item.status = 'running'
+      refreshProgress()
+      try {
+        const result = await scanner.scanWorkload(w, (event) => onScanEvent(item, event))
+        store.saveScan(w, { at: new Date().toISOString(), external: state.settings.external, ...result })
+        item.status = 'done'
+        item.score = result.summary.score
+      } catch (error) {
+        item.status = 'error'
+        item.error = error.message
+        state.run.failed++
+        toast(`Scan failed for ${w.name}: ${error.message}`, 'danger')
+        if (error.sessionExpired) {
+          for (const rest of queue.splice(0)) Object.assign(state.run.items.get(rest.id), { status: 'error', error: 'Not run, session expired' })
+        }
+      } finally {
+        state.run.finished++
+        render()
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, queue.length) }, worker))
+  state.running = false
+  render()
+  const done = targets.length - state.run.failed
+  if (done) toast(`Scanned ${done} workload${done === 1 ? '' : 's'}.`, state.run.failed ? 'warn' : 'success')
+}
+
+function findingCard(f) {
+  return el('div', { class: 'azc-card azc-card--compact finding' }, [
+    el('div', { class: 'azc-row' }, [f.status === 'fail' ? severityTag(f.severity) : statusTag(f.status), el('span', { class: 'azc-tag', text: f.control })]),
+    el('div', { class: 'finding__title', text: f.title }),
+    el('div', { class: 'azc-meta', text: `${f.resource.type} · ${f.resource.name}` }),
+    f.detail ? el('div', { class: 'finding__text', text: f.detail }) : null,
+    f.evidence?.length ? el('ul', { class: 'finding__evidence' }, f.evidence.map((e) => el('li', { text: e }))) : null,
+    f.status !== 'pass' ? el('div', { class: 'finding__text', text: f.recommendation }) : null,
+  ])
+}
+
+function section(title, children) {
+  return el('div', { class: 'drawer-section' }, [el('h3', { text: title }), ...[].concat(children)])
+}
+
+function renderDrawer() {
+  const w = state.known.get(state.drawerId)
+  if (!w) return closeDrawer()
+  const entry = store.targetHistory(w.id)
+  const last = latest(entry)
+  drawerTitle.textContent = w.name
+  drawerFooter.replaceChildren(
+    button('Report', () => openReport([w.id]), 'outlined', { disabled: !last }),
+    button(state.run?.items.get(w.id)?.status === 'running' ? 'Scanning…' : last ? 'Scan again' : 'Scan', () => scan([w.id]), 'primary', { disabled: state.running }),
+  )
+
+  if (!last) {
+    drawerBody.replaceChildren(el('div', { class: 'azc-empty' }, [el('span', { text: 'This workload has not been scanned yet.' })]))
+    return
+  }
+
+  const prev = previous(entry)
+  const diff = store.diffScans(prev, last)
+  const open = last.findings.filter((f) => f.status === 'fail').sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity))
+  const inconclusive = last.findings.filter((f) => f.status === 'inconclusive')
+  const passed = last.findings.filter((f) => f.status === 'pass')
+
+  drawerBody.replaceChildren(
+    el('div', { class: 'score-row' }, [
+      el('span', { class: 'azc-metric', text: String(last.summary.score) }),
+      el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [
+        el('div', { class: 'azc-row' }, [scoreTag(last.summary.score), delta(last.summary.score, prev?.summary.score)]),
+        el('span', { class: 'azc-meta', text: `Scanned ${formatDate(last.at)}${last.external ? '' : ' · external probe off'}` }),
+      ]),
+      sparkline(entry.scans.slice(-12).map((s) => s.summary.score), 120, 32),
+    ]),
+    prev
+      ? section('Since the previous scan', [
+          el('p', { class: 'finding__text', text: `${diff.resolved.length} resolved, ${diff.added.length} new, ${diff.persisting.length} still open (previous scan ${formatDate(prev.at)}).` }),
+          ...diff.resolved.map((f) => el('div', { class: 'azc-row' }, [el('span', { class: 'azc-tag azc-tag--success', text: 'resolved' }), el('span', { class: 'finding__text', text: `${f.title} · ${f.resource.name}` })])),
+          ...diff.added.map((f) => el('div', { class: 'azc-row' }, [el('span', { class: 'azc-tag azc-tag--danger', text: 'new' }), el('span', { class: 'finding__text', text: `${f.title} · ${f.resource.name}` })])),
+        ])
+      : null,
+    section(`Open risks (${open.length})`, open.length ? open.map(findingCard) : el('p', { class: 'finding__text', text: 'No open risks.' })),
+    inconclusive.length ? section(`Inconclusive (${inconclusive.length})`, inconclusive.map(findingCard)) : null,
+    section(`Passed (${passed.length})`, el('ul', { class: 'pass-list' }, passed.map((f) => el('li', { text: `${f.title} · ${f.resource.name}` })))),
+    section(
+      'History',
+      el('div', { class: 'azc-table-wrap' }, el('table', { class: 'azc-table' }, [
+        el('thead', {}, el('tr', {}, ['Scan', 'Score', 'C', 'H', 'M', 'L'].map((h) => el('th', { text: h })))),
+        el('tbody', {}, [...entry.scans].reverse().map((s) => el('tr', {}, [
+          el('td', { text: formatDate(s.at) }),
+          el('td', { class: 'azc-num', text: String(s.summary.score) }),
+          ...SEVERITIES.map((k) => el('td', { class: 'azc-num', text: String(s.summary.counts[k]) })),
+        ]))),
+      ])),
+    ),
+  )
+}
+
+function openDrawer(id) {
+  state.drawerId = id
+  renderDrawer()
+  drawer.dataset.open = 'true'
+  document.getElementById('drawer-close').focus()
+}
+
+function closeDrawer() {
+  state.drawerId = null
+  drawer.dataset.open = 'false'
+}
+
+function reportEntries() {
+  const saved = store.loadAll()
+  const ids = state.reportIds || (state.selected.size ? [...state.selected] : Object.keys(saved.targets))
+  return ids.map((id) => saved.targets[id]).filter((e) => latest(e))
+}
+
+function openReport(ids = null) {
+  state.reportIds = ids
+  closeDrawer()
+  if (location.hash === '#report') render()
+  else location.hash = 'report'
+  window.scrollTo({ top: 0 })
+}
+
+function renderReportView() {
+  const entries = reportEntries()
+  const scope = state.reportIds ? 'workload' : state.selected.size ? 'selected workload' : 'scanned workload'
+  const user = state.user
+  setHeading({
+    title: 'Security assessment report',
+    description: `${user?.name || 'Azion account'}${user?.clientId ? ` · account ${user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
+  })
+  actions.replaceChildren(
+    button('Back to workloads', () => ((state.reportIds = null), (location.hash = '')), 'outlined'),
+    button('Print', () => window.print(), 'secondary', { disabled: !entries.length }),
+  )
+  closeDrawer()
+  content.replaceChildren(
+    entries.length
+      ? buildReport({ entries })
+      : el('div', { class: 'azc-card azc-empty' }, [el('span', { text: 'No scanned workload in this selection. Scan at least one workload to build the report.' })]),
+  )
+}
+
+function clearResults() {
+  if (!confirm('Delete every saved scan result for this account from this browser?')) return
+  store.clearAll()
+  closeDrawer()
+  render()
+  toast('Saved results cleared.', 'success')
+}
+
+function load(session) {
+  state.user = session.user
+  store.useAccount(session.user)
+  state.known = new Map()
+  state.selected.clear()
+  state.list = { ...EMPTY_LIST }
+  state.total = null
+  render()
+  loadPage(1)
+}
+
+document.getElementById('drawer-close').addEventListener('click', closeDrawer)
+window.addEventListener('hashchange', render)
+
+let printTheme = null
+window.addEventListener('beforeprint', () => {
+  const root = document.documentElement
+  printTheme = [...root.classList].find((c) => c.startsWith('theme-')) || null
+  if (printTheme) root.classList.replace(printTheme, 'theme-light')
+})
+window.addEventListener('afterprint', () => {
+  if (printTheme) document.documentElement.classList.replace('theme-light', printTheme)
+  printTheme = null
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && drawer.dataset.open === 'true') closeDrawer()
+})
+
+AzionCommunity.init({
+  appName: 'Security Checks',
+  nav: [],
+  menu: [
+    { label: 'Report', onClick: () => openReport() },
+    { label: 'Clear saved results', onClick: clearResults, danger: true },
+  ],
+  footer: { repository: null },
+  onSession: (session) => (session.authenticated ? load(session) : renderSignedOut()),
+})

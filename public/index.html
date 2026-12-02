@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Security Checks</title>
+    <link rel="icon" href="https://community.azion.app/kit/v1/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="https://community.azion.app/kit/v1/azion-community.css" />
+    <link rel="stylesheet" href="/app.css" />
+    <script src="https://community.azion.app/kit/v1/azion-community.js"></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body data-app-name="Security Checks">
+    <main class="azc-main">
+      <div class="azc-page-heading">
+        <div class="azc-page-heading__text">
+          <h1 id="page-title">Security Checks</h1>
+          <p class="azc-description" id="page-description">Audits your workloads against the Azion hardening checklist: Origin Shield, WAF in Blocking, Bot Manager, rate limiting and TLS. Results stay in this browser, so each new scan shows how the account evolved.</p>
+        </div>
+        <div class="azc-page-heading__actions" id="actions"></div>
+      </div>
+      <section id="content"></section>
+    </main>
+    <aside class="azc-drawer" id="drawer" aria-labelledby="drawer-title" data-open="false">
+      <div class="azc-drawer__header">
+        <h2 id="drawer-title" class="drawer-title"></h2>
+        <button class="azc-close" type="button" id="drawer-close" aria-label="Close details">
+          <svg class="azc-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+        </button>
+      </div>
+      <div class="azc-drawer__body" id="drawer-body"></div>
+      <div class="azc-drawer__footer" id="drawer-footer"></div>
+    </aside>
+  </body>
+</html>
