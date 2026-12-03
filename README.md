@@ -39,14 +39,13 @@ src/functions/
 | `ORG-HTTP` | medium | Transport policy or origin protocol policy is not HTTPS only | v4 connector, v3 origin |
 | `FW-MISSING` | critical | Workload deployment has no firewall | v4 deployment |
 | `FW-INACTIVE` | critical | Firewall inactive | v4 firewall |
-| `FW-DEBUG` | low | Firewall debug rules enabled | v4 firewall |
 | `FW-RATE` | high | No active rule with `set_rate_limit` | firewall rules |
 | `FW-NETPROT` | medium | Network Protection module disabled | v4 firewall |
 | `FW-NETLIST` | low | No Deny or Drop rule matching a network list | firewall rules |
 | `WAF-MODULE` | critical | WAF module disabled on the firewall | v4 firewall |
 | `WAF-NONE` | critical | No active rule applies a WAF | firewall rules |
 | `WAF-MODE` | critical | A rule applies the WAF in a mode other than `blocking` | firewall rules |
-| `WAF-SCOPE` | medium | No WAF rule matches every path | firewall rules |
+| `WAF-SCOPE` | medium | No WAF rule matches every path (excluding only static extensions still counts as every path) | firewall rules |
 | `WAF-EXC-COUNT` | medium at 10, high at 25 | Active WAF exceptions | WAF exceptions |
 | `WAF-EXC-BROAD` | high | Exception for every rule (`rule_id` 0) or every path without conditions | WAF exceptions |
 | `WAF-SENS` | medium | Threat family at `lowest` sensitivity | WAF thresholds |
@@ -54,7 +53,6 @@ src/functions/
 | `TLS-MIN` | medium | Workload minimum TLS below 1.2 | v4 workload |
 | `TLS-REDIRECT` | medium | HTTP ports open without a `redirect_http_to_https` rule | workload, application rules |
 | `WL-DOMAIN` | low | Default workload domain serves the app while custom domains exist | v4 workload |
-| `APP-DEBUG` | low | Application debug rules enabled | v4 application |
 
 Score: severity-weighted share of evaluated checks that passed (critical 25, high 10, medium 5, low 2). Inconclusive checks are left out.
 

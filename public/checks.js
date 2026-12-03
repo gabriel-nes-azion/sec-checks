@@ -55,13 +55,6 @@ export const CHECKS = {
     pass: 'Firewall is active',
     recommendation: 'Activate the Firewall so its rules run for every request.',
   },
-  'FW-DEBUG': {
-    control: 'Firewall',
-    severity: 'low',
-    title: 'Firewall debug rules enabled',
-    pass: 'Firewall debug rules disabled',
-    recommendation: 'Disable debug rules in production. Debug headers expose which rules ran to anyone sending requests.',
-  },
   'FW-RATE': {
     control: 'Firewall',
     severity: 'high',
@@ -110,7 +103,8 @@ export const CHECKS = {
     severity: 'medium',
     title: 'WAF does not cover every path',
     pass: 'WAF covers every path',
-    recommendation: 'Apply the WAF to every path that receives user-controlled data. Do not leave admin endpoints or APIs out of inspection without a technical reason.',
+    recommendation:
+      'Apply the WAF to every path that receives user-controlled data. Excluding traditional static files (images, fonts, CSS, JS) is fine, but extensions served by handlers or services, such as .ashx, .asmx and .svc in ASP.NET, must stay under inspection. Do not leave admin endpoints or APIs out of inspection without a technical reason.',
   },
   'WAF-EXC-COUNT': {
     control: 'WAF',
@@ -169,13 +163,6 @@ export const CHECKS = {
     pass: 'Check ran',
     recommendation: 'Scan again. If the error persists, check that the signed-in user can read this resource.',
   },
-  'APP-DEBUG': {
-    control: 'Attack surface',
-    severity: 'low',
-    title: 'Application debug rules enabled',
-    pass: 'Application debug rules disabled',
-    recommendation: 'Disable debug rules on the Application in production.',
-  },
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -212,6 +199,8 @@ function conditions(rule) {
 }
 
 const URI_VARIABLES = /\$\{?(uri|request_uri|request)\}?/
+const EXTENSION_GROUP = /\\\.\((?:\?:)?([\w|]+)\)/
+const STATIC_EXTENSIONS = new Set(['css', 'js', 'mjs', 'map', 'png', 'jpg', 'jpeg', 'gif', 'ico', 'svg', 'webp', 'avif', 'bmp', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'swf', 'mp4', 'webm', 'mp3'])
 
 function isBroadCondition(c) {
   if (!c) return true
@@ -223,9 +212,26 @@ function isBroadCondition(c) {
   return false
 }
 
+/** Extensions a URI condition keeps out of the rule, from a does_not_match pattern like \.(png|css|js)$. */
+function excludedExtensions(c) {
+  if (c?.operator !== 'does_not_match' || !URI_VARIABLES.test(c.variable || '')) return []
+  const match = String(c.argument ?? '').match(EXTENSION_GROUP)
+  return match ? match[1].toLowerCase().split('|').filter(Boolean) : []
+}
+
+function isStaticExclusion(c) {
+  const extensions = excludedExtensions(c)
+  return extensions.length > 0 && extensions.every((e) => STATIC_EXTENSIONS.has(e))
+}
+
 function isCatchAll(rule) {
   const groups = conditions(rule)
-  return groups.length === 0 || groups.some((group) => group.every(isBroadCondition))
+  return groups.length === 0 || groups.some((group) => group.every((c) => isBroadCondition(c) || isStaticExclusion(c)))
+}
+
+function nonStaticExclusions(rules) {
+  const extensions = rules.flatMap((rule) => conditions(rule).flat().flatMap(excludedExtensions))
+  return [...new Set(extensions.filter((e) => !STATIC_EXTENSIONS.has(e)))]
 }
 
 function describeCriteria(rule) {
@@ -447,7 +453,6 @@ export function createScanner({ external = true } = {}) {
         const onOff = (v) => (v === false ? 'off' : 'on')
         log(`${fwRes.name}: firewall ${onOff(fw?.active)} · WAF module ${onOff(modules.waf?.enabled)} · Network Protection ${onOff(modules.network_protection?.enabled)}`)
         findings.push(check(fw?.active === false, 'FW-INACTIVE', fwRes))
-        findings.push(check(Boolean(fw?.debug ?? fw?.debug_rules), 'FW-DEBUG', fwRes))
         findings.push(check(modules.network_protection?.enabled === false, 'FW-NETPROT', fwRes))
         findings.push(check(modules.waf?.enabled === false, 'WAF-MODULE', fwRes))
       })
@@ -464,7 +469,15 @@ export function createScanner({ external = true } = {}) {
             findings.push(check(mode !== 'blocking', 'WAF-MODE', ruleRes, { title: `WAF in ${mode} mode`, detail: `Rule "${ruleRes.name}" applies WAF #${behavior.attributes?.waf_id} in ${mode} mode.` }))
           }
           if (wafRules.length) {
-            findings.push(check(!wafRules.some(({ rule }) => isCatchAll(rule)), 'WAF-SCOPE', fwRes, { detail: `WAF runs only when: ${wafRules.map(({ rule }) => describeCriteria(rule) || 'always').join(' | ')}.` }))
+            const scope = wafRules.map(({ rule }) => describeCriteria(rule) || 'always').join(' | ')
+            const unreviewed = nonStaticExclusions(wafRules.map(({ rule }) => rule))
+            const review = unreviewed.length ? ` Excluded extensions that are not static files: ${unreviewed.map((e) => `.${e}`).join(', ')}.` : ''
+            findings.push(
+              check(!wafRules.some(({ rule }) => isCatchAll(rule)), 'WAF-SCOPE', fwRes, {
+                detail: `WAF runs only when: ${scope}.${review}`,
+                passExtra: { detail: `WAF runs when: ${scope}.` },
+              }),
+            )
           }
           findings.push(check(behaviorsOf(list, 'set_rate_limit').length === 0, 'FW-RATE', fwRes))
           findings.push(check(!list.some((r) => usesNetworkList(r) && (r.behaviors || []).some((b) => ['deny', 'drop'].includes(b?.type))), 'FW-NETLIST', fwRes))
@@ -527,7 +540,6 @@ export function createScanner({ external = true } = {}) {
         (await step('Application rules', async (log) => {
           const app = await getOptional(`/v4/workspace/applications/${appId}`)
           const appRes = { type: 'application', id: appId, name: app?.name || `Application #${appId}` }
-          if (app) findings.push(check(Boolean(app.debug ?? app.debug_rules), 'APP-DEBUG', appRes))
           const list = activeRules((await getAllOptional(`/v4/workspace/applications/${appId}/request_rules`)) || [])
           const redirects = behaviorsOf(list, 'redirect_http_to_https').length > 0
           log(`${appRes.name}: ${list.length} active request rules · redirect to HTTPS ${redirects ? 'present' : 'absent'}`)
