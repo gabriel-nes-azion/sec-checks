@@ -3,7 +3,7 @@
   "bucket": "sec-checks",
   "preset": "javascript",
   "env": "production",
-  "prefix": "20261202135414",
+  "prefix": "20261203100505",
   "rotate-prefix": true,
   "not-first-run": true,
   "function": [
