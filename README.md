@@ -126,3 +126,7 @@ npm run deploy     # see the azion-community-deploy skill for the first deploy
 ```
 
 Locally the direct probe runs from your machine, not from Azion. Deploy to test it from Azion infrastructure.
+
+## License
+
+[MIT](LICENSE). Fork, change and redistribute freely, keeping the copyright notice.
