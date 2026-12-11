@@ -1,7 +1,8 @@
-import { getAll, getPage } from './api.js'
+import { getAll, getOptional, getPage } from './api.js'
 import { createScanner, SEVERITIES, workloadDomains } from './checks.js'
 import * as store from './store.js'
 import { buildReport } from './report.js'
+import { switchStatus, openSwitchDialog } from './switch.js'
 import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon } from './ui.js'
 
 const SCAN_CONCURRENCY = 2
@@ -32,6 +33,10 @@ const state = {
   reportIds: null,
   drawerId: null,
   settings: store.loadSettings(),
+  canSwitch: false,
+  switchReason: null,
+  switchStatus: null,
+  account: null,
 }
 
 const toast = (message, severity = 'info') => AzionCommunity.toast(message, { severity })
@@ -43,7 +48,11 @@ function button(label, onClick, variant = 'secondary', extra = {}) {
 }
 
 function renderSignedOut() {
+  loadToken += 1
   state.user = null
+  state.account = null
+  state.canSwitch = false
+  renderSwitchMenu()
   setHeading(LIST_HEADING)
   actions.replaceChildren()
   closeDrawer()
@@ -58,6 +67,7 @@ function renderSignedOut() {
 function renderActions() {
   const busy = state.running || state.listing
   actions.replaceChildren(
+    state.canSwitch ? button('Switch account', switchAccount, 'outlined', { disabled: busy }) : '',
     button('Report', () => openReport(), 'outlined', { disabled: !Object.keys(store.loadAll().targets).length }),
     button(state.selected.size ? `Scan selected (${state.selected.size})` : 'Scan selected', () => scan([...state.selected]), 'secondary', { disabled: busy || !state.selected.size }),
     button(state.listing ? 'Listing workloads…' : busy ? 'Scanning…' : 'Scan all', scanAll, 'primary', { disabled: busy || state.listing || state.total === 0 }),
@@ -504,7 +514,7 @@ function renderReportView() {
   const user = state.user
   setHeading({
     title: 'Security assessment report',
-    description: `${user?.name || 'Azion account'}${user?.clientId ? ` · account ${user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
+    description: `${state.account?.name || user?.name || 'Azion account'}${state.account?.clientId || user?.clientId ? ` · account ${state.account?.clientId || user.clientId}` : ''} · ${entries.length} ${scope}${entries.length === 1 ? '' : 's'} · generated ${formatDate(new Date().toISOString())}`,
   })
   actions.replaceChildren(
     button('Back to workloads', () => ((state.reportIds = null), (location.hash = '')), 'outlined'),
@@ -526,15 +536,99 @@ function clearResults() {
   toast('Saved results cleared.', 'success')
 }
 
-function load(session) {
+const SWITCH_UNAVAILABLE = {
+  console_session_required: 'Switching accounts needs a Console session. Sign out and sign in with your Azion Console session (azsid).',
+  not_allowed: 'This user cannot switch to other accounts.',
+  console_unavailable: 'Azion Console did not answer. Try again in a moment.',
+  session_expired: 'Your Console session expired. Sign out and sign in again.',
+}
+// Reasons that may change without signing in again, so a click checks again instead of repeating the last answer.
+const SWITCH_RETRY = new Set([null, 'console_unavailable'])
+
+async function switchAccount({ intro } = {}) {
+  if (state.running) return toast('Wait for the scan to finish before switching accounts.', 'warn')
+  if (!state.canSwitch && SWITCH_RETRY.has(state.switchReason)) applySwitch(await switchStatus())
+  if (!state.user) return
+  if (!state.canSwitch) return toast(SWITCH_UNAVAILABLE[state.switchReason] || SWITCH_UNAVAILABLE.console_unavailable, 'warn')
+  openSwitchDialog({ status: state.switchStatus, intro, onSwitched: () => AzionCommunity.refreshSession() })
+}
+
+const SWITCH_ICON =
+  '<svg class="azc-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>'
+
+/** Adds "Switch account" under the account block of the kit user menu, where Azion Console keeps it. */
+function mountSwitchMenu() {
+  const menu = document.getElementById('azc-user-menu')
+  const account = menu?.querySelector('.azc-menu__account')
+  if (!account || menu.querySelector('.switch-menu')) return
+  const item = el('button', { class: 'azc-menu__item', type: 'button', role: 'menuitem' }, [el('span', { class: 'switch-menu__label', text: 'Switch account' })])
+  item.insertAdjacentHTML('afterbegin', SWITCH_ICON)
+  item.addEventListener('click', () => {
+    // Close the menu only if the kit has not closed it already, so it never reopens behind the dialog.
+    const toggle = document.querySelector('[aria-controls="azc-user-menu"]')
+    if (toggle?.getAttribute('aria-expanded') === 'true' || !menu.hidden) toggle?.click()
+    switchAccount()
+  })
+  account.after(el('div', { class: 'azc-menu__section switch-menu', role: 'group', hidden: true }, item))
+}
+
+function renderSwitchMenu() {
+  const section = document.querySelector('#azc-user-menu .switch-menu')
+  if (section) section.hidden = !state.user
+}
+
+let statusToken = 0
+
+function applySwitch(status) {
+  state.switchStatus = status
+  state.canSwitch = Boolean(status.available)
+  state.switchReason = status.reason || (status.available ? null : 'console_unavailable')
+  if (location.hash !== '#report') renderActions()
+}
+
+/**
+ * Shows "Switch account" only when the signed-in user can enter other accounts. A sign-in answer carries the check
+ * (switchAccount, atLogin); a page load asks /api/switch-account/status in the background, so it never waits on Console.
+ */
+async function checkSwitch(session) {
+  const token = ++statusToken
+  const status = session.switchAccount || (await switchStatus())
+  if (token !== statusToken || !state.user) return
+  applySwitch(status)
+  // Right after sign-in into a brand, reseller or group account, offer the accounts under it, as Azion Console does.
+  if (status.atLogin && status.available && status.current && status.current.type !== 'clients') {
+    switchAccount({ intro: `Signed in as ${state.user.name || state.user.email} in ${status.current.name}. Enter an account below, or close to stay here.` })
+  }
+}
+
+let loadToken = 0
+
+/** The account the session is in, from API v4 for every sign-in method. null when the API cannot tell. */
+async function currentAccount() {
+  const raw = await getOptional('/v4/iam/account').catch(() => null)
+  if (!raw || raw.id == null) return null
+  return { id: raw.id, name: raw.name || raw.company_name || `Account ${raw.id}`, clientId: raw.client_id || null, type: raw.account_type || null }
+}
+
+async function load(session) {
+  const token = ++loadToken
+  state.canSwitch = false
+  state.switchReason = null
+  state.switchStatus = null
   state.user = session.user
-  store.useAccount(session.user)
+  renderSwitchMenu()
+  // Saved results are keyed by the account, so it is resolved before anything reads or writes them.
+  const account = await currentAccount()
+  if (token !== loadToken || state.user !== session.user) return
+  state.account = account
+  store.useAccount(session.user, account)
   state.known = new Map()
   state.selected.clear()
   state.list = { ...EMPTY_LIST }
   state.total = null
   render()
   loadPage(1)
+  checkSwitch(session)
 }
 
 document.getElementById('drawer-close').addEventListener('click', closeDrawer)
@@ -562,5 +656,10 @@ AzionCommunity.init({
     { label: 'Clear saved results', onClick: clearResults, danger: true },
   ],
   footer: { repository: null },
-  onSession: (session) => (session.authenticated ? load(session) : renderSignedOut()),
+  onSession: (session) => {
+    mountSwitchMenu()
+    return session.authenticated ? load(session) : renderSignedOut()
+  },
 })
+mountSwitchMenu()
+renderSwitchMenu()

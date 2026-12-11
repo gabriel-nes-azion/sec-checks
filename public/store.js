@@ -22,9 +22,27 @@ function write(key, value) {
   }
 }
 
-/** Scopes saved results to the signed-in account, so switching accounts never mixes reports. */
-export function useAccount(user) {
-  accountKey = `${PREFIX}.${user?.clientId || user?.email || 'anonymous'}`
+/**
+ * Scopes saved results to the account the session is in, so switching accounts never mixes reports.
+ * account is the current account ({ id, clientId }) from API v4 /iam/account. Brand, reseller and group accounts have
+ * no client_id, so the account id is the key. Results saved under the old client_id key move to the new key once.
+ * Without an account (API unavailable) it falls back to the old key: client_id, then email.
+ */
+export function useAccount(user, account = null) {
+  const legacy = `${PREFIX}.${user?.clientId || user?.email || 'anonymous'}`
+  if (!account?.id) {
+    accountKey = legacy
+    return accountKey
+  }
+  accountKey = `${PREFIX}.account.${account.id}`
+  const old = account.clientId ? `${PREFIX}.${account.clientId}` : null
+  try {
+    if (old && !localStorage.getItem(accountKey) && localStorage.getItem(old)) {
+      localStorage.setItem(accountKey, localStorage.getItem(old))
+      localStorage.removeItem(old)
+    }
+  } catch {}
+  return accountKey
 }
 
 export function loadAll() {

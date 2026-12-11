@@ -7,9 +7,16 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "azion build",
-    "deploy": "./scripts/deploy.sh"
+    "deploy": "./scripts/deploy.sh",
+    "test": "node --test 'test/**/*.test.js'"
   },
   "devDependencies": {
     "azion": "^3.1.5"
+  },
+  "overrides": {
+    "@fastly/js-compute": "3.46.0",
+    "@bytecodealliance/weval": "0.5.1",
+    "tar": "^8.1.7",
+    "minimatch": "^11.0.12"
   }
 }
