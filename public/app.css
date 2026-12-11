@@ -409,3 +409,17 @@
     print-color-adjust: exact;
   }
 }
+
+/* Switch account dialog */
+.switch-filters { align-items: flex-end; flex-wrap: wrap; }
+.switch-search { flex: 1 1 240px; }
+.switch-list { display: flex; flex-direction: column; min-height: 120px; max-height: 50vh; overflow-y: auto; border: 1px solid var(--surface-border); border-radius: 6px; }
+.switch-list > .azc-meta, .switch-list > .azc-spinner { margin: var(--space-4); }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--surface-border); }
+.switch-row:last-child { border-bottom: 0; }
+.switch-row__text { gap: 2px; min-width: 0; }
+.switch-row__name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.switch-pager { justify-content: space-between; }
+.switch-intro { margin: 0; font-weight: 500; }
+.switch-current { justify-content: space-between; padding: var(--space-3); border: 1px solid var(--surface-border); border-radius: 6px; }
+.switch-row[aria-selected='true'] { background: var(--surface-hover, transparent); }
