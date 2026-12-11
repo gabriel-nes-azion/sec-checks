@@ -18,6 +18,7 @@ public/
   checks.js                      check catalog and scanner
   store.js                       localStorage history and scan diff
   report.js                      report markup
+  switch.js                      switch account dialog
   ui.js                          DOM, tags, state icons, sparkline and chart helpers
   app.css
 scripts/
@@ -26,6 +27,7 @@ scripts/
 src/functions/
   main.js                        routes
   probe.js                       origin reachability probe
+  switch-account.js              switch account through the Console session
   community-auth.js              kit session handler, never edit
 ```
 
@@ -84,13 +86,32 @@ The Function never probes a URL sent by the browser: it receives a connector id 
 | `* /api/azion/*` | Azion API v4 as the signed-in user |
 | `* /api/azion-v3/*` | Azion API v3 (`api.azionapi.net`) as the signed-in user, used for origins |
 | `POST /api/probe` | Body `{ kind: "connector", id }` or `{ kind: "origin", applicationId, originKey }`, plus `external: false` to skip check-host.net. Returns `{ name, skipped, targets: [{ url, direct, external: { requestId, nodes } }] }` |
+| `GET /api/switch-account/status` | `{ available, types, current: { id, name, clientId, type, parentId }, reason? }`. Available only for Console sessions (`azsid`) whose user can read a Console account list |
+| `GET /api/switch-account/accounts?type=&q=&page=` | Accounts the user can enter. `type` is `clients`, `groups`, `resellers` or `brands`. Returns `{ results: [{ id, name, clientId, type, parentId }], count, page, pageSize }` |
+| `GET /api/switch-account/nested?page=` | Accounts nested under the current account, same shape |
+| `POST /api/switch-account/switch` | Body `{ id }`. Same-origin JSON only. Switches the Console session and keeps the last `azsid` Console sets. Returns `{ switched, id }` |
 | `GET /api/probe/external?id=` | Polls a check-host.net request. Returns `{ done, nodes: [{ node, state: open\|closed\|pending, detail }] }` |
+
+## Switch account
+
+Users who can enter other accounts (Azion staff, and customer users of brand, reseller and group accounts) switch from "Switch account" in the user menu, under the account block as in Azion Console, or from the page actions. The picker has two tabs:
+
+* **This account**: the current account, the accounts nested under it (API v4 `/iam/accounts`, which lists the children of the current account) and "Up to parent account" (`parent_id`). A group user walks down into a client and back up.
+* **All accounts**: the Console list of every account the user can reach, by type (only the types Console lets the user read) and with search.
+
+Eligibility is the Console list itself: a user who can read at least one list type can switch. `client_id` cannot decide it, because SSO returns the `client_id` of the account the session is in. The check runs at sign-in: the Function wraps the kit session handler, so a successful `POST /api/auth/login`, `/mfa`, `/token` or `/azsid` answer carries `switchAccount: { available, types, current, reason?, atLogin }` (about 1.5 to 2 s more at sign-in, each call capped at 4 s, failing closed). `GET /api/auth/session` is not decorated, so a page load never waits on Console; the page asks `/api/switch-account/status` in the background. When the session lands in a brand, reseller or group account at sign-in, the picker opens right away. The menu item explains why switching is unavailable, and checks again when the last answer was a Console outage.
+
+Only Console sessions (`azsid`) can switch: the Console endpoint authenticates only with `azsid`. Email and password or Personal token sign-ins get `reason: console_session_required`.
+
+Console behavior this relies on, checked live in December 2026: the Console list depends on the user, not on the current account, and has no parent filter; list ids are account ids; a switch moves the session server side (the old `azsid` follows the new account) and sends two `Set-Cookie: azsid` lines (the second for 14 days); the `account_type` in the switch answer is not the target type.
+
+Security: the Function never forwards a path or parameter name from the browser. The account type is an allowlist, the id must be numeric, search is at most 100 printable characters and URL-encoded, and only `id`, `name`, `client_id`, type and `parent_id` reach the browser. The switch requires a JSON body from the same origin (`Origin` and `Sec-Fetch-Site`). Of the cookies Console sets, only the last valid `azsid` is kept, host-only, `HttpOnly`, `Secure`, `SameSite=Lax`, with the kit lifetime of 8 hours. Upstream redirects are never followed and count as an expired session. Eligibility is cached per session (hashed) for 5 minutes, except outages; the current account is never cached.
 
 ## Storage
 
 | Key | Content |
 |---|---|
-| `sec-checks.v1.<clientId>` | `{ targets: { [workloadId]: { name, domains, scans: [{ at, summary, findings, links, external }] } } }`, last 30 scans per workload |
+| `sec-checks.v1.account.<accountId>` | `{ targets: { [workloadId]: { name, domains, scans: [{ at, summary, findings, links, external }] } } }`, last 30 scans per workload |
 | `sec-checks.v1.settings` | `{ external }` |
 
 The diff between two scans compares open risks by `key` (`<check id>\|<resource type>:<resource id>`).
@@ -122,6 +143,7 @@ Live at <https://sec-check.azion.app> (map domain `https://wjv6wsvlng4.map.azion
 ```sh
 npm install
 npm run dev        # http://localhost:8787, PORT to change
+npm test           # unit tests, offline (fake Azion upstreams)
 npm run deploy     # see the azion-community-deploy skill for the first deploy
 ```
 
