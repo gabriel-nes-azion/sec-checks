@@ -12,5 +12,11 @@
   },
   "devDependencies": {
     "azion": "^3.1.5"
+  },
+  "overrides": {
+    "@fastly/js-compute": "3.46.0",
+    "@bytecodealliance/weval": "0.5.1",
+    "tar": "^8.1.7",
+    "minimatch": "^11.0.12"
   }
 }
