@@ -24,6 +24,7 @@ public/
   api.js                         Azion API v4 and v3 calls through the Function, pagination
   checks.js                      check catalog and scanner
   store.js                       localStorage history bound to the session sid, and scan diff
+  session-guard.js               one page serves one session: restart on any sid change
   report.js                      report markup
   switch.js                      switch account dialog
   ui.js                          DOM, tags, state icons, sparkline and chart helpers
@@ -241,7 +242,7 @@ Live at <https://sec-check.azion.app> (map domain `https://wjv6wsvlng4.map.azion
 | Application | `sec-checks` |
 | Workload | `sec-checks`, domain `sec-check.azion.app` |
 
-`npm run deploy` rotates the storage prefix, uploads `public/`, updates the Function and rules, then purges both domains.
+`npm run deploy` first runs `npm test` and aborts on any failure (`test/isolation.test.js` holds the data isolation contract). After the deploy it runs `scripts/smoke.mjs` on the live domain: every signed-out `/api/*` call must refuse with `no-store`, or the script deactivates the domain at once; then it confirms the live `app.js`, `store.js` and `session-guard.js` are the tested bytes. It also rotates the storage prefix, uploads `public/`, updates the Function and rules, then purges both domains.
 
 ## Commands
 

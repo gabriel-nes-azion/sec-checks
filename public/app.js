@@ -1,6 +1,7 @@
 import { getAll, getOptional, getPage, surface } from './api.js'
 import { createScanner, SEVERITIES, workloadDomains, looksStatic, contractNotice } from './checks.js'
 import * as store from './store.js'
+import { createSessionGuard } from './session-guard.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
 import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
@@ -880,15 +881,8 @@ async function load(session) {
  * switch) forgets every saved result and reloads, so no scan in flight, list, report or cache of one session can reach
  * the next one. Saved results carry their owner sid and are deleted on load when it does not match.
  */
-let pageSid = null
-let restarting = false
-
 function restart() {
-  if (restarting) return
-  restarting = true
-  loadToken += 1
-  store.forgetAll()
-  location.reload()
+  guard.restart()
 }
 
 /** The sid of the current cookies, asked to the Function directly (the kit's cached session has none). */
@@ -903,24 +897,26 @@ async function currentSid(session) {
   }
 }
 
-async function onSession(session) {
-  if (restarting) return
+const guard = createSessionGuard({
+  currentSid,
+  claim: (sid) => store.claim(sid),
+  load: (session) => load(session),
+  signedOut: () => renderSignedOut(),
+  restart: () => {
+    loadToken += 1
+    store.forgetAll()
+    location.reload()
+  },
+})
+
+function onSession(session) {
   mountSwitchMenu()
-  if (!session.authenticated) return pageSid ? restart() : renderSignedOut()
-  const sid = await currentSid(session)
-  if (restarting) return
-  // Without a fingerprint the page cannot prove whose data it would show, so it shows none.
-  if (!sid) return pageSid ? restart() : renderSignedOut()
-  if (pageSid && sid !== pageSid) return restart()
-  if (pageSid === sid) return
-  pageSid = sid
-  store.claim(sid)
-  return load(session)
+  return guard.onSession(session)
 }
 
 // A sign-in or sign-out in another tab changes the cookies this tab uses: reload rather than mix sessions.
 window.addEventListener('storage', (event) => {
-  if (event.key === store.OWNER_STORAGE_KEY && pageSid && event.newValue !== pageSid) restart()
+  if (event.key === store.OWNER_STORAGE_KEY) guard.onOwnerChange(event.newValue)
 })
 
 document.getElementById('drawer-close').addEventListener('click', closeDrawer)
