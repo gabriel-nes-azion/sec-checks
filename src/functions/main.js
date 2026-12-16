@@ -3,6 +3,7 @@ import { createProbe } from './probe.js'
 import { createSiteCheck } from './site-check.js'
 import { createSurface } from './surface.js'
 import { createSwitchAccount } from './switch-account.js'
+import { withSessionId } from './session-id.js'
 
 const auth = createCommunityAuth({ userAgent: 'sec-checks/1' })
 const azion = createAzionProxy(auth)
@@ -13,7 +14,8 @@ const siteCheck = createSiteCheck(auth)
 const surface = createSurface(auth)
 const switchAccount = createSwitchAccount(auth, { userAgent: 'sec-checks/1' })
 // Sign-in and session answers also report whether the user can switch accounts.
-const authHandle = switchAccount.decorateAuth(auth.handle)
+// Every authenticated answer also carries sid, the credential fingerprint the page uses to keep sessions apart.
+const authHandle = withSessionId(switchAccount.decorateAuth(auth.handle))
 
 export async function handle(request) {
   return (

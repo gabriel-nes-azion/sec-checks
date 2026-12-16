@@ -22,26 +22,56 @@ function write(key, value) {
   }
 }
 
+const OWNER_KEY = `${PREFIX}.owner`
+
 /**
- * Scopes saved results to the account the session is in, so switching accounts never mixes reports.
- * account is the current account ({ id, clientId }) from API v4 /iam/account. Brand, reseller and group accounts have
- * no client_id, so the account id is the key. Results saved under the old client_id key move to the new key once.
- * Without an account (API unavailable) it falls back to the old key: client_id, then email.
+ * Binds the saved results to one session. sid is the credential fingerprint the Function answers with the session.
+ * Results saved under any other sid (another token, another user, a session from before this guard) are deleted
+ * before anything reads them. Returns true when results from another session were found and deleted.
  */
-export function useAccount(user, account = null) {
-  const legacy = `${PREFIX}.${user?.clientId || user?.email || 'anonymous'}`
-  if (!account?.id) {
-    accountKey = legacy
-    return accountKey
-  }
-  accountKey = `${PREFIX}.account.${account.id}`
-  const old = account.clientId ? `${PREFIX}.${account.clientId}` : null
+export function claim(sid) {
+  let current = null
   try {
-    if (old && !localStorage.getItem(accountKey) && localStorage.getItem(old)) {
-      localStorage.setItem(accountKey, localStorage.getItem(old))
-      localStorage.removeItem(old)
+    current = localStorage.getItem(OWNER_KEY)
+  } catch {}
+  if (current === sid) return false
+  const hadOther = hasSavedResults()
+  forgetAll()
+  try {
+    localStorage.setItem(OWNER_KEY, sid)
+  } catch {}
+  return hadOther
+}
+
+/** The sid the saved results belong to, or null. */
+export function owner() {
+  try {
+    return localStorage.getItem(OWNER_KEY)
+  } catch {
+    return null
+  }
+}
+
+export const OWNER_STORAGE_KEY = OWNER_KEY
+
+function hasSavedResults() {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && key.startsWith(`${PREFIX}.`) && key !== SETTINGS_KEY && key !== OWNER_KEY) return true
     }
   } catch {}
+  return false
+}
+
+/**
+ * Scopes saved results to the account the session is in, so switching accounts never mixes reports.
+ * account is the current account ({ id }) from API v4 /iam/account. Without an account (API unavailable) nothing is
+ * kept across page loads: results go to a key that forgetAll clears on the next session change, and no name, email or
+ * client_id is ever used as a key, because those can repeat across accounts.
+ */
+export function useAccount(_user, account = null) {
+  accountKey = account?.id != null ? `${PREFIX}.account.${account.id}` : `${PREFIX}.unresolved`
   return accountKey
 }
 
