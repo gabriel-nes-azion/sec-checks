@@ -2,7 +2,7 @@
 
 Audits the workloads of an Azion account against the hardening checklist for AI-driven automated attacks (`blog-post.md`): Origin Shield, WAF in Blocking, Bot Manager, rate limiting, network lists, firewall rule order, TLS and certificates, security headers and DNS. Each condition that fails becomes a risk with a severity and a recommendation.
 
-The workload list (domains on v3 accounts) loads one page of 25 at a time from the API, with Previous and Next. The search box queries the API (`search`), so it finds workloads on pages not loaded yet. Pick workloads across pages and scan them, or use "Scan all", which fetches the full list only when the scan starts. Results are saved in `localStorage`, scoped to the signed-in account, and every new scan is compared with the previous one, so the UI and the PDF report show what was resolved, what is new and how the score evolved.
+The workload list (domains on v3 accounts) loads one page of 25 at a time from the API, with Previous and Next. The search box queries the API (`search`), so it finds workloads on pages not loaded yet. Pick workloads across pages and scan them, or use "Scan all", which fetches the full list only when the scan starts. Results are saved in `localStorage`, bound to one session and deleted whenever the session changes. Every authenticated `/api/auth/*` answer carries `sid`, a fingerprint of the credential (the cookies are HttpOnly, so the page cannot see them), and a page serves exactly one `sid`: another token, sign-out, an account switch or a sign-in in another tab forgets every saved result and reloads the page, so no list, report, cache or scan in flight of one session reaches the next (see `src/functions/session-id.js`). Every new scan is compared with the previous one, so the UI and the PDF report show what was resolved, what is new and how the score evolved.
 
 ## Layout
 
@@ -23,7 +23,8 @@ public/
   consumption-view.js            Consumption tab: tiles, monthly bars with projection, coverage, product table
   api.js                         Azion API v4 and v3 calls through the Function, pagination
   checks.js                      check catalog and scanner
-  store.js                       localStorage history and scan diff
+  store.js                       localStorage history bound to the session sid, and scan diff
+  session-guard.js               one page serves one session: restart on any sid change
   report.js                      report markup
   switch.js                      switch account dialog
   ui.js                          DOM, tags, state icons, sparkline and chart helpers
@@ -37,6 +38,7 @@ src/functions/
   site-check.js                  DNS, certificate and security headers of the workload domains
   surface.js                     subdomains in public certificates (crt.sh) that no workload serves
   switch-account.js              switch account through the Console session
+  session-id.js                  sid: credential fingerprint that keeps sessions apart in the page
   community-auth.js              kit session handler, never edit
 ```
 
@@ -240,7 +242,7 @@ Live at <https://sec-check.azion.app> (map domain `https://wjv6wsvlng4.map.azion
 | Application | `sec-checks` |
 | Workload | `sec-checks`, domain `sec-check.azion.app` |
 
-`npm run deploy` rotates the storage prefix, uploads `public/`, updates the Function and rules, then purges both domains.
+`npm run deploy` first runs `npm test` and aborts on any failure (`test/isolation.test.js` holds the data isolation contract). After the deploy it runs `scripts/smoke.mjs` on the live domain: every signed-out `/api/*` call must refuse with `no-store`, or the script deactivates the domain at once; then it confirms the live `app.js`, `store.js` and `session-guard.js` are the tested bytes. It also rotates the storage prefix, uploads `public/`, updates the Function and rules, then purges both domains.
 
 ## Commands
 

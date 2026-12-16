@@ -87,8 +87,16 @@ function fakeAzion() {
   return fake
 }
 
+// AbortSignal.timeout does not keep Node's event loop alive, so a ref'd timer holds it until the abort fires;
+// without it node:test cancels every later test as "Promise resolution is still pending".
 function hang(init) {
-  return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))))
+  return new Promise((_, reject) => {
+    const keepAlive = setInterval(() => {}, 1000)
+    init.signal?.addEventListener('abort', () => {
+      clearInterval(keepAlive)
+      reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }))
+    })
+  })
 }
 
 function app() {

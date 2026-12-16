@@ -1,6 +1,7 @@
 import { getAll, getOptional, getPage, surface } from './api.js'
 import { createScanner, SEVERITIES, workloadDomains, looksStatic, contractNotice } from './checks.js'
 import * as store from './store.js'
+import { createSessionGuard } from './session-guard.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
 import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
@@ -175,6 +176,8 @@ function button(label, onClick, variant = 'secondary', extra = {}) {
 
 function renderSignedOut() {
   loadToken += 1
+  // Saved results never outlive the session in this browser.
+  store.forgetAll()
   state.user = null
   state.account = null
   state.canSwitch = false
@@ -785,7 +788,8 @@ async function switchAccount({ intro } = {}) {
   if (!state.canSwitch && SWITCH_RETRY.has(state.switchReason)) applySwitch(await switchStatus())
   if (!state.user) return
   if (!state.canSwitch) return toast(SWITCH_UNAVAILABLE[state.switchReason] || SWITCH_UNAVAILABLE.console_unavailable, 'warn')
-  openSwitchDialog({ status: state.switchStatus, intro, onSwitched: () => AzionCommunity.refreshSession() })
+  // Another account is another data owner: start over from a clean page.
+  openSwitchDialog({ status: state.switchStatus, intro, onSwitched: () => restart() })
 }
 
 const SWITCH_ICON =
@@ -871,6 +875,50 @@ async function load(session) {
   checkSwitch(session)
 }
 
+/*
+ * Session isolation. A page serves exactly one session, identified by sid (a fingerprint of the credential, from the
+ * Function; the cookies are HttpOnly). Any change of sid (another token, sign-out, sign-in in another tab, account
+ * switch) forgets every saved result and reloads, so no scan in flight, list, report or cache of one session can reach
+ * the next one. Saved results carry their owner sid and are deleted on load when it does not match.
+ */
+function restart() {
+  guard.restart()
+}
+
+/** The sid of the current cookies, asked to the Function directly (the kit's cached session has none). */
+async function currentSid(session) {
+  if (session?.sid) return session.sid
+  try {
+    const res = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' } })
+    const body = await res.json()
+    return body?.authenticated && typeof body.sid === 'string' ? body.sid : null
+  } catch {
+    return null
+  }
+}
+
+const guard = createSessionGuard({
+  currentSid,
+  claim: (sid) => store.claim(sid),
+  load: (session) => load(session),
+  signedOut: () => renderSignedOut(),
+  restart: () => {
+    loadToken += 1
+    store.forgetAll()
+    location.reload()
+  },
+})
+
+function onSession(session) {
+  mountSwitchMenu()
+  return guard.onSession(session)
+}
+
+// A sign-in or sign-out in another tab changes the cookies this tab uses: reload rather than mix sessions.
+window.addEventListener('storage', (event) => {
+  if (event.key === store.OWNER_STORAGE_KEY) guard.onOwnerChange(event.newValue)
+})
+
 document.getElementById('drawer-close').addEventListener('click', closeDrawer)
 window.addEventListener('hashchange', render)
 window.addEventListener('popstate', render)
@@ -900,10 +948,7 @@ AzionCommunity.init({
     { label: 'Clear saved results', onClick: clearResults, danger: true },
   ],
   footer: { repository: null },
-  onSession: (session) => {
-    mountSwitchMenu()
-    return session.authenticated ? load(session) : renderSignedOut()
-  },
+  onSession: (session) => onSession(session),
 })
 mountSwitchMenu()
 renderSwitchMenu()
