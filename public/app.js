@@ -175,6 +175,8 @@ function button(label, onClick, variant = 'secondary', extra = {}) {
 
 function renderSignedOut() {
   loadToken += 1
+  // Saved results never outlive the session in this browser.
+  store.forgetAll()
   state.user = null
   state.account = null
   state.canSwitch = false

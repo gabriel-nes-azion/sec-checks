@@ -2,7 +2,7 @@
 
 Audits the workloads of an Azion account against the hardening checklist for AI-driven automated attacks (`blog-post.md`): Origin Shield, WAF in Blocking, Bot Manager, rate limiting, network lists, firewall rule order, TLS and certificates, security headers and DNS. Each condition that fails becomes a risk with a severity and a recommendation.
 
-The workload list (domains on v3 accounts) loads one page of 25 at a time from the API, with Previous and Next. The search box queries the API (`search`), so it finds workloads on pages not loaded yet. Pick workloads across pages and scan them, or use "Scan all", which fetches the full list only when the scan starts. Results are saved in `localStorage`, scoped to the signed-in account, and every new scan is compared with the previous one, so the UI and the PDF report show what was resolved, what is new and how the score evolved.
+The workload list (domains on v3 accounts) loads one page of 25 at a time from the API, with Previous and Next. The search box queries the API (`search`), so it finds workloads on pages not loaded yet. Pick workloads across pages and scan them, or use "Scan all", which fetches the full list only when the scan starts. Results are saved in `localStorage`, scoped to the signed-in account and deleted whenever there is no session (sign-out, expired session, page opened signed out), and every new scan is compared with the previous one, so the UI and the PDF report show what was resolved, what is new and how the score evolved.
 
 ## Layout
 

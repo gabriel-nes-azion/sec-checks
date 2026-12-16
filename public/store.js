@@ -101,6 +101,22 @@ export function clearAll() {
   } catch {}
 }
 
+/**
+ * Deletes the saved results of every account from this browser, keeping only the settings. Called whenever there is
+ * no session (sign-out, expired session, page opened signed out), so the next person on a shared computer finds nothing.
+ */
+export function forgetAll() {
+  try {
+    const keys = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && key.startsWith(`${PREFIX}.`) && key !== SETTINGS_KEY) keys.push(key)
+    }
+    for (const key of keys) localStorage.removeItem(key)
+  } catch {}
+  accountKey = `${PREFIX}.anonymous`
+}
+
 export function loadSettings() {
   return { external: true, ...read(SETTINGS_KEY, {}) }
 }

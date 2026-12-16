@@ -7,6 +7,10 @@ globalThis.localStorage = {
   getItem: (k) => (memory.has(k) ? memory.get(k) : null),
   setItem: (k, v) => memory.set(k, String(v)),
   removeItem: (k) => memory.delete(k),
+  key: (i) => [...memory.keys()][i] ?? null,
+  get length() {
+    return memory.size
+  },
 }
 
 const store = await import('../public/store.js')
@@ -59,4 +63,19 @@ test('pagination follows the page size the server reports', () => {
   assert.equal(hasNextPage({ count: 40, page: 2, pageSize: 20, results: [] }), false)
   assert.equal(hasNextPage({ count: null, page: 1, pageSize: 50, results: new Array(50) }), true)
   assert.equal(hasNextPage({ count: null, page: 1, pageSize: 50, results: new Array(20) }), false)
+})
+
+test('forgetAll deletes every saved result in the browser and keeps the settings', () => {
+  store.useAccount(staff, { id: 1, clientId: 'acme1' })
+  store.saveScan({ id: 'w1', name: 'a' }, scan(10))
+  store.useAccount(staff, { id: 2, clientId: null })
+  store.saveAccountScan(scan(20))
+  memory.set('sec-checks.v1.acme9', '{}')
+  store.saveSettings({ external: false })
+  memory.set('other-app', 'x')
+  store.forgetAll()
+  assert.deepEqual([...memory.keys()].sort(), ['other-app', 'sec-checks.v1.settings'])
+  assert.deepEqual(store.loadAll(), { targets: {} })
+  store.saveScan({ id: 'w2', name: 'b' }, scan(30))
+  assert.ok(!memory.has('sec-checks.v1.account.2'), 'writes after forgetAll do not land in the last account key')
 })
