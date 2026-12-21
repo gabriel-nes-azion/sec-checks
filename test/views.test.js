@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { accountView, riskGroups, scoreTrend, domainRows } from '../public/views.js'
+import { accountView, riskGroups, scoreTrend, domainRows, sortWorkloads } from '../public/views.js'
 
 const f = (id, severity, status = 'fail', resource = { type: 'firewall', id: 1, name: 'fw' }, extra = {}) => ({ id, severity, status, control: id.startsWith('WAF') ? 'WAF' : 'TLS', title: id, resource, key: `${id}|${resource.type}:${resource.id}`, ...extra })
 const scan = (at, score, findings) => ({ at, summary: { score, counts: {} }, findings, links: {} })
@@ -78,4 +78,21 @@ test('shortDetail drops what the row already shows', async () => {
   assert.equal(shortDetail(f), 'WAF #50890 in Logging')
   assert.equal(shortDetail({ detail: 'Valid until 2021-10-24 (-1878 days).', resource: { name: 'cert' } }), 'Valid until 2021-10-24 (-1878 days)')
   assert.equal(shortDetail({ detail: '', resource: { name: 'x' } }), '')
+})
+
+test('sortWorkloads sorts by a saved-scan column and keeps never-scanned workloads last', () => {
+  const s = (at, score, counts = {}) => ({ at, summary: { score, counts: { critical: 0, high: 0, medium: 0, low: 0, ...counts } } })
+  const targets = {
+    1: { scans: [s('2026-12-01T00:00:00Z', 80), s('2026-12-10T00:00:00Z', 50, { critical: 3 })] },
+    2: { scans: [s('2026-12-12T00:00:00Z', 90, { critical: 1 })] },
+    3: { scans: [s('2026-12-05T00:00:00Z', 50, { critical: 3 })] },
+  }
+  const list = [{ id: 1, name: 'a' }, { id: 2, name: 'b' }, { id: 3, name: 'c' }, { id: 4, name: 'd' }]
+  const ids = (sort) => sortWorkloads(list, targets, sort).map((w) => w.id)
+  assert.deepEqual(ids({ key: 'score', dir: 'asc' }), [1, 3, 2, 4], 'ties keep the name order')
+  assert.deepEqual(ids({ key: 'score', dir: 'desc' }), [2, 1, 3, 4])
+  assert.deepEqual(ids({ key: 'critical', dir: 'desc' }), [1, 3, 2, 4])
+  assert.deepEqual(ids({ key: 'change', dir: 'asc' }), [1, 2, 3, 4], 'only workload 1 has a change')
+  assert.deepEqual(ids({ key: 'last', dir: 'desc' }), [2, 1, 3, 4])
+  assert.deepEqual(ids({ key: 'name', dir: 'desc' }), [1, 2, 3, 4], 'name is sorted by the API')
 })

@@ -4,7 +4,7 @@ import * as store from './store.js'
 import { buildReport } from './report.js'
 import { switchStatus, openSwitchDialog } from './switch.js'
 import { el, severityTag, statusTag, scoreTag, delta, formatDate, sparkline, stateIcon, contractNote } from './ui.js'
-import { renderOverview, renderRisks, renderDomains, accountView, domainRows, controlTiles, domainCards } from './views.js'
+import { renderOverview, renderRisks, renderDomains, accountView, domainRows, controlTiles, domainCards, WORKLOAD_SORTS, sortWorkloads } from './views.js'
 import { severityBar } from './charts.js'
 import { loadAccounting, loadCoverage } from './consumption.js'
 import { renderConsumption } from './consumption-view.js'
@@ -35,7 +35,7 @@ const LIST_HEADING = { title: pageTitle.textContent, description: pageDescriptio
 const MAX_LOG_LINES = 40
 const PAGE_SIZE = 25
 const SEARCH_DEBOUNCE_MS = 300
-const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '' }
+const EMPTY_LIST = { page: 1, rows: [], count: null, hasNext: false, loading: false, error: null, query: '', applied: '', sort: { key: 'name', dir: 'asc' }, full: null }
 // "Security Checks" (the app name, home) is the original page: metrics, workload list, drawer and report. Insights and
 // Consumption are added in the header nav. Old hashes from the first tabbed version still land in the right place.
 const INSIGHT_TABS = [
@@ -258,19 +258,34 @@ function remember(list) {
 
 let listToken = 0
 
+// Sorting by a saved-scan column needs every workload of the search, so that list is read once and paged here.
 async function loadPage(page) {
   const token = ++listToken
   const query = state.list.query.trim()
+  const { sort } = state.list
   state.list = { ...state.list, page, loading: true, error: null }
   refreshList()
   try {
-    const qs = new URLSearchParams({ ordering: 'name' })
-    if (query) qs.set('search', query)
-    const { results, count } = await getPage(`/v4/workspace/workloads?${qs}`, page, PAGE_SIZE)
-    if (token !== listToken) return
-    const hasNext = count != null ? page * PAGE_SIZE < count : results.length === PAGE_SIZE
-    state.list = { ...state.list, rows: remember(results), count, hasNext, loading: false, applied: query }
-    if (!query) state.total = count ?? (hasNext ? null : (page - 1) * PAGE_SIZE + results.length)
+    if (WORKLOAD_SORTS[sort.key]?.value) {
+      let full = state.list.full
+      if (full?.query !== query) {
+        const qs = new URLSearchParams({ ordering: 'name' })
+        if (query) qs.set('search', query)
+        full = { query, rows: remember(await getAll(`/v4/workspace/workloads?${qs}`)) }
+      }
+      if (token !== listToken) return
+      const count = full.rows.length
+      state.list = { ...state.list, full, count, hasNext: page * PAGE_SIZE < count, loading: false, applied: query }
+      if (!query) state.total = count
+    } else {
+      const qs = new URLSearchParams({ ordering: sort.dir === 'desc' ? '-name' : 'name' })
+      if (query) qs.set('search', query)
+      const { results, count } = await getPage(`/v4/workspace/workloads?${qs}`, page, PAGE_SIZE)
+      if (token !== listToken) return
+      const hasNext = count != null ? page * PAGE_SIZE < count : results.length === PAGE_SIZE
+      state.list = { ...state.list, rows: remember(results), count, hasNext, loading: false, applied: query }
+      if (!query) state.total = count ?? (hasNext ? null : (page - 1) * PAGE_SIZE + results.length)
+    }
   } catch (error) {
     if (token !== listToken) return
     state.list = { ...state.list, loading: false, error: error.message }
@@ -289,9 +304,33 @@ function messageRow(children) {
   return el('tr', {}, el('td', { colspan: 11 }, el('div', { class: 'cell-status' }, children)))
 }
 
+function visibleRows(saved) {
+  const { sort, full, page, rows } = state.list
+  if (!WORKLOAD_SORTS[sort.key]?.value || !full) return rows
+  return sortWorkloads(full.rows, saved.targets, sort).slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+}
+
+function setSort(key) {
+  const { sort } = state.list
+  state.list.sort = sort.key === key ? { key, dir: sort.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: WORKLOAD_SORTS[key].dir }
+  loadPage(1)
+}
+
+function sortHeader(key) {
+  const { sort } = state.list
+  const active = sort.key === key
+  const label = WORKLOAD_SORTS[key].label
+  return el('th', { 'aria-sort': active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none' },
+    el('button', { type: 'button', class: `th-sort${active ? ' th-sort--active' : ''}`, onClick: () => setSort(key), 'aria-label': `Sort by ${label}` }, [
+      label,
+      el('span', { class: 'th-sort__icon', 'aria-hidden': 'true', text: active ? (sort.dir === 'asc' ? '▲' : '▼') : '↕' }),
+    ]))
+}
+
 function renderWorkloadList() {
   const saved = store.loadAll()
-  const { rows, loading, error, page, count, hasNext, applied } = state.list
+  const { loading, error, page, count, hasNext, applied } = state.list
+  const rows = visibleRows(saved)
   const query = state.list.query.trim()
   const allSelected = rows.length > 0 && rows.every((w) => state.selected.has(w.id))
 
@@ -308,7 +347,12 @@ function renderWorkloadList() {
         },
       }),
     ])),
-    ...['Workload', 'Score', 'Change', 'Trend', 'Critical', 'High', 'Medium', 'Low', 'Last scan'].map((h) => el('th', { text: h })),
+    sortHeader('name'),
+    sortHeader('score'),
+    sortHeader('change'),
+    el('th', { text: 'Trend' }),
+    ...SEVERITIES.map(sortHeader),
+    sortHeader('last'),
   ])
 
   const body = rows.map((w) => {

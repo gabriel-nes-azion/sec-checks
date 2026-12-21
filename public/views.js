@@ -563,6 +563,30 @@ const SURFACE_STATES = [
   { key: 'azion', label: 'Point to Azion', cls: 'out--blocked', tone: 'good' },
   { key: 'gone', label: 'No DNS record', cls: 'cat--4', tone: 'none' },
 ]
+// ---------- Workload list ----------
+
+const scoreOf = (entry) => latest(entry)?.summary.score
+
+/** Sortable columns of the workload list. name sorts through the API, the others on the scans saved in the browser. */
+export const WORKLOAD_SORTS = {
+  name: { label: 'Workload', dir: 'asc' },
+  score: { label: 'Score', dir: 'asc', value: scoreOf },
+  change: { label: 'Change', dir: 'asc', value: (e) => (scoreOf(e) == null || previous(e) == null ? null : scoreOf(e) - previous(e).summary.score) },
+  ...Object.fromEntries(SEVERITIES.map((k) => [k, { label: k[0].toUpperCase() + k.slice(1), dir: 'desc', value: (e) => latest(e)?.summary.counts[k] }])),
+  last: { label: 'Last scan', dir: 'desc', value: (e) => latest(e)?.at },
+}
+
+/** Sorts workloads by a saved-scan column. Workloads without a value go last in both directions, ties keep their order. */
+export function sortWorkloads(workloads, targets, { key, dir }) {
+  const value = WORKLOAD_SORTS[key]?.value
+  if (!value) return workloads
+  const sign = dir === 'desc' ? -1 : 1
+  return workloads
+    .map((w) => ({ w, v: value(targets[w.id]) }))
+    .sort((a, b) => (a.v == null || b.v == null ? (a.v == null) - (b.v == null) : a.v < b.v ? -sign : a.v > b.v ? sign : 0))
+    .map((x) => x.w)
+}
+
 // ---------- Origins ----------
 
 export const ORIGIN_FILTER_INFO = {
