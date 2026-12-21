@@ -645,16 +645,56 @@ function directText(direct) {
   return `not reachable (${direct.reason || 'error'})`
 }
 
+// Until check-host.net answers, nodes holds the node list it started with, keyed by node name.
+const nodesOf = (check) => (Array.isArray(check?.nodes) ? check.nodes : [])
+
 function externalText(ext, enabled) {
   if (!enabled) return 'external probe disabled'
   if (!ext) return 'not tested'
   if (ext.error) return `failed: ${ext.error}`
-  const nodes = ext.nodes || []
+  const nodes = nodesOf(ext)
   const open = nodes.filter((n) => n.state === 'open').length
   const closed = nodes.filter((n) => n.state === 'closed').length
   if (open) return `reachable from ${open}/${nodes.length} nodes`
   if (nodes.length && closed === nodes.length) return `blocked on ${nodes.length}/${nodes.length} nodes`
   return 'did not finish'
+}
+
+function httpText(http, enabled) {
+  if (!enabled) return 'external probe disabled'
+  if (!http) return 'not tested'
+  if (http.error) return `failed: ${http.error}`
+  const nodes = nodesOf(http)
+  if (!nodes.length || nodes.some((n) => n.state === 'pending')) return 'did not finish'
+  const byStatus = new Map()
+  for (const n of nodes) if (n.status) byStatus.set(n.status, (byStatus.get(n.status) || 0) + 1)
+  if (byStatus.size) return [...byStatus].map(([status, count]) => `HTTP ${status} on ${count}/${nodes.length} nodes`).join(', ')
+  return `no HTTP answer (${[...new Set(nodes.map((n) => n.detail).filter(Boolean))].join(', ') || 'error'})`
+}
+
+/** How an origin filters access from outside Azion, worst first. */
+export const ORIGIN_FILTERS = ['open', 'inconclusive', 'l7', 'l3']
+
+/**
+ * Classifies one probed endpoint from the outside view: l3 when every node had the connection refused or dropped, l7
+ * when every HTTP answer was 403 Forbidden, open for any other status, inconclusive when the tests cannot tell.
+ */
+export function endpointFilter({ direct, external, http } = {}) {
+  const tcp = nodesOf(external)
+  const statuses = nodesOf(http).filter((n) => n.status).map((n) => n.status)
+  if (statuses.length) return statuses.every((s) => s === 403) ? 'l7' : 'open'
+  if (tcp.some((n) => n.state === 'open')) {
+    const httpDone = !http?.error && nodesOf(http).length > 0 && nodesOf(http).every((n) => n.state !== 'pending')
+    return httpDone ? 'open' : 'inconclusive'
+  }
+  if (tcp.length && tcp.every((n) => n.state === 'closed') && direct?.reachable) return 'l3'
+  return 'inconclusive'
+}
+
+/** The weakest filter across the endpoints of one origin. */
+export function originFilter(filters) {
+  if (!filters.length) return 'inconclusive'
+  return ORIGIN_FILTERS.find((f) => filters.includes(f))
 }
 
 /**
@@ -684,7 +724,7 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
   }
 
   async function runProbe(input, log) {
-    log(external ? 'Connecting from Azion and starting check-host.net TCP checks' : 'Connecting from Azion (external probe disabled)', 'start')
+    log(external ? 'Connecting from Azion and starting check-host.net TCP and HTTP checks' : 'Connecting from Azion (external probe disabled)', 'start')
     const started = await startProbe({ ...input, external })
     const targets = started.targets || []
     if (started.skipped) log(`${started.skipped} Azion-hosted address skipped`, 'skipped')
@@ -692,47 +732,60 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
     for (const t of targets) log(`${t.url} from Azion: ${directText(t.direct)}`, `direct:${t.url}`)
     for (const target of targets) {
       const key = `ext:${target.url}`
-      if (!target.external?.requestId) {
-        log(`${target.url} from check-host.net: ${externalText(target.external, external)}`, key)
-        continue
-      }
-      const total = Object.keys(target.external.nodes || {}).length
-      let result = null
-      for (let i = 0; i < PROBE_POLLS; i++) {
+      const httpKey = `http:${target.url}`
+      const pending = [
+        target.external?.requestId && { field: 'external', kind: 'tcp' },
+        target.http?.requestId && { field: 'http', kind: 'http' },
+      ].filter(Boolean)
+      const total = Object.keys(target.external?.nodes || {}).length
+      for (let i = 0; i < PROBE_POLLS && pending.length; i++) {
         await sleep(PROBE_INTERVAL_MS)
-        result = await probeResult(target.external.requestId).catch((error) => ({ error: error.message }))
-        if (result.error || result.done) break
-        const answered = (result.nodes || []).filter((n) => n.state !== 'pending').length
-        log(`${target.url} from check-host.net: ${answered}/${total} nodes answered`, key)
+        for (const p of [...pending]) {
+          const result = await probeResult(target[p.field].requestId, p.kind).catch((error) => ({ error: error.message }))
+          target[p.field] = { ...target[p.field], ...result }
+          if (result.error || result.done) pending.splice(pending.indexOf(p), 1)
+        }
+        if (pending.length) {
+          const answered = [target.external, target.http].map((check) => nodesOf(check).filter((n) => n.state !== 'pending').length)
+          log(`${target.url} from check-host.net: ${answered[0]}/${total} TCP and ${answered[1]}/${total} HTTP nodes answered`, key)
+        }
       }
-      target.external = { ...target.external, ...result }
-      log(`${target.url} from check-host.net: ${externalText(target.external, external)}`, key)
+      log(`${target.url} TCP from check-host.net: ${externalText(target.external, external)}`, key)
+      log(`${target.url} HTTP from check-host.net: ${httpText(target.http, external)}`, httpKey)
     }
     return { ...started, targets }
   }
 
   function probeVerdict(resource, result) {
     const evidence = []
+    const endpoints = []
     let reachable = 0
     let blocked = 0
     for (const t of result.targets) {
-      const nodes = t.external?.nodes || []
-      const open = nodes.filter((n) => n.state === 'open').length
+      const nodes = nodesOf(t.external)
       const closed = nodes.filter((n) => n.state === 'closed').length
-      evidence.push(`${t.url}: from Azion ${directText(t.direct)}, from check-host.net ${externalText(t.external, external)}`)
-      if (open) reachable++
+      const filter = endpointFilter(t)
+      const statuses = nodesOf(t.http).filter((n) => n.status).map((n) => n.status)
+      endpoints.push({ url: t.url, filter, statuses, tcp: externalText(t.external, external), http: httpText(t.http, external) })
+      evidence.push(`${t.url}: from Azion ${directText(t.direct)}, from check-host.net TCP ${externalText(t.external, external)}, HTTP ${httpText(t.http, external)}`)
+      if (nodes.some((n) => n.state === 'open') || statuses.length) reachable++
       else if (nodes.length && closed === nodes.length && t.direct?.reachable) blocked++
     }
+    const data = { filter: external ? originFilter(endpoints.map((e) => e.filter)) : 'inconclusive', endpoints }
     if (!result.targets.length) {
-      return finding('ORG-REACH', resource, { status: 'inconclusive', title: 'Origin not probed', detail: 'No probeable HTTP address (Azion-hosted or storage origin).', evidence })
+      return finding('ORG-REACH', resource, { status: 'inconclusive', title: 'Origin not probed', detail: 'No probeable HTTP address (Azion-hosted or storage origin).', evidence, data })
     }
-    if (reachable) return finding('ORG-REACH', resource, { detail: `${reachable} of ${result.targets.length} origin endpoints accept connections from outside Azion.`, evidence })
-    if (blocked === result.targets.length) return pass('ORG-REACH', resource, { detail: 'Reachable from Azion and blocked from public Internet nodes.', evidence })
+    if (reachable) {
+      const layer7 = data.filter === 'l7' ? ' Every HTTP request from outside got 403 Forbidden, so a Layer 7 rule filters it, but the port stays open.' : ''
+      return finding('ORG-REACH', resource, { detail: `${reachable} of ${result.targets.length} origin endpoints accept connections from outside Azion.${layer7}`, evidence, data })
+    }
+    if (blocked === result.targets.length) return pass('ORG-REACH', resource, { detail: 'Reachable from Azion and blocked from public Internet nodes.', evidence, data })
     return finding('ORG-REACH', resource, {
       status: 'inconclusive',
       title: 'Origin probe inconclusive',
       detail: 'The origin did not answer from outside Azion, but the Azion-side test did not confirm it is up either. Check that the origin is online.',
       evidence,
+      data,
     })
   }
 

@@ -858,6 +858,9 @@
 .donut-row { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; }
 .donut__track { fill: none; stroke: var(--surface-hover); stroke-width: 16; }
 .donut__part { fill: none; stroke-width: 16; }
+.donut__part.out--blocked { stroke: var(--status-success); }
+.donut__part.out--detected { stroke: var(--status-warning); }
+.donut__part.out--learning { stroke: var(--status-danger); }
 .donut__center { font-family: var(--font-mono); font-size: 22px; fill: var(--text-primary); }
 .donut__caption { font-size: 11px; fill: var(--text-secondary); }
 

@@ -2,7 +2,7 @@ import { SEVERITIES, contractNotice } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, scoreTag, formatDate, contractNote } from './ui.js'
 import { scoreGauge, severityBar, stackedRows, trendChart, radarChart, badge, scoreBand, SCORE_NOTE } from './charts.js'
-import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable, pillarScores } from './views.js'
+import { accountView, riskGroups, scoreTrend, fixFirstList, controlRows, controlTiles, domainRows, domainTable, originRows, originSection, pillarScores } from './views.js'
 
 const NOT_AUTOMATED = [
   ['Access Control', 'Admin services restricted to authorized networks and identities, MFA and least-privilege tokens.'],
@@ -111,6 +111,7 @@ export function buildReport({ entries, account = null }) {
   const groups = riskGroups(view.open)
   const trend = scoreTrend(scanned)
   const domains = domainRows({ targets })
+  const origins = originRows({ targets })
   const totalOpen = SEVERITIES.reduce((n, k) => n + totals[k], 0)
 
   return el('div', { class: 'report' }, [
@@ -140,6 +141,8 @@ export function buildReport({ entries, account = null }) {
     trend.length > 1 ? trendChart(trend) : null,
     domains.length ? el('h3', { text: `Domains (${domains.length})` }) : null,
     domains.length ? domainTable(domains) : null,
+    origins.length ? el('h3', { text: `Origins (${origins.length})` }) : null,
+    origins.length ? originSection(origins) : null,
     el('h3', { text: 'Workloads' }),
     table(
       ['Workload', 'First scan', 'Previous', 'Latest', 'Change', 'Critical', 'High'],
@@ -152,7 +155,7 @@ export function buildReport({ entries, account = null }) {
     ),
     el('h3', { text: 'Method' }),
     el('p', {
-      text: 'Configuration checks read the account through the Azion API. The origin test opens a connection to every HTTP origin twice: from Azion infrastructure, which must succeed, and from public check-host.net nodes outside Azion, which must be refused. Enabling the Origin Shield module alone does not pass this test. The origin firewall must deny every source outside the Azion Origin Shield prefixes. Each workload domain is requested from Azion infrastructure to check the certificate it presents and grade six security headers (A to D), and resolved through dns.google to check that it points to Azion.',
+      text: 'Configuration checks read the account through the Azion API. The origin test opens a connection to every HTTP origin from Azion infrastructure, which must succeed, and from public check-host.net nodes outside Azion, over TCP, which must be refused, and over HTTP, whose status tells a Layer 7 filter (403 Forbidden) from an open origin (any other status). Enabling the Origin Shield module alone does not pass this test. The origin firewall must deny every source outside the Azion Origin Shield prefixes. Each workload domain is requested from Azion infrastructure to check the certificate it presents and grade six security headers (A to D), and resolved through dns.google to check that it points to Azion.',
     }),
     el('p', { text: 'Hardening score: it measures which protections are applied and how they are configured, not how effectively they block attacks. It is the share of evaluated checks that passed, weighted 25 for critical, 10 for high, 5 for medium and 2 for low. Inconclusive checks, and the WAF, rate limit and Bot Manager checks of workloads marked as static content only, are left out.' }),
     el('h3', { text: 'Not verified automatically' }),

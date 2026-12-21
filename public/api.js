@@ -93,8 +93,8 @@ export function startProbe(body) {
   })
 }
 
-export function probeResult(id) {
-  return request(`/api/probe/external?id=${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } })
+export function probeResult(id, kind = 'tcp') {
+  return request(`/api/probe/external?id=${encodeURIComponent(id)}&kind=${kind}`, { headers: { Accept: 'application/json' } })
 }
 
 /** Runs DNS, TLS and security header checks on the domains of one workload. The Function reads the domains itself. */

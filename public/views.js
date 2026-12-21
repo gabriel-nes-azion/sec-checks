@@ -1,4 +1,4 @@
-import { CHECKS, ACTIONS, WEIGHTS, SEVERITIES, contractNotice, summarize } from './checks.js'
+import { CHECKS, ACTIONS, WEIGHTS, SEVERITIES, ORIGIN_FILTERS, contractNotice, summarize } from './checks.js'
 import { diffScans } from './store.js'
 import { el, severityTag, formatDate, contractNote } from './ui.js'
 import { scoreGauge, scoreBand, severityBar, stackedRows, trendChart, badge, radarChart, donut, SEVERITY_ORDER, SCORE_NOTE } from './charts.js'
@@ -563,6 +563,74 @@ const SURFACE_STATES = [
   { key: 'azion', label: 'Point to Azion', cls: 'out--blocked', tone: 'good' },
   { key: 'gone', label: 'No DNS record', cls: 'cat--4', tone: 'none' },
 ]
+// ---------- Origins ----------
+
+export const ORIGIN_FILTER_INFO = {
+  open: { label: 'Open', tone: 'poor', cls: 'out--learning', note: 'answers from outside Azion with a status other than 403' },
+  inconclusive: { label: 'Inconclusive', tone: 'none', cls: 'cat--4', note: 'the tests could not tell how the origin filters access' },
+  l7: { label: 'Layer 7 filter', tone: 'fair', cls: 'out--detected', note: 'accepts the connection and answers 403 Forbidden' },
+  l3: { label: 'Layer 3 filter', tone: 'good', cls: 'out--blocked', note: 'the firewall refuses or drops the connection' },
+}
+
+// Scans saved before the HTTP test only tell whether the port was closed.
+function originState(f) {
+  if (f.data?.filter) return { filter: f.data.filter, endpoints: f.data.endpoints || [] }
+  return { filter: f.status === 'pass' ? 'l3' : 'inconclusive', endpoints: [], legacy: f.status !== 'pass' }
+}
+
+/** Every probed origin once, with the workloads that use it and its latest result, weakest filter first. */
+export function originRows(saved) {
+  const byKey = new Map()
+  for (const e of Object.values(saved.targets)) {
+    const scan = latest(e)
+    if (!scan) continue
+    for (const f of scan.findings) {
+      if (f.id !== 'ORG-REACH') continue
+      const row = byKey.get(f.key)
+      if (!row) byKey.set(f.key, { key: f.key, resource: f.resource, finding: f, at: scan.at, workloads: [e.name] })
+      else {
+        if (!row.workloads.includes(e.name)) row.workloads.push(e.name)
+        if (scan.at > row.at) Object.assign(row, { finding: f, at: scan.at })
+      }
+    }
+  }
+  return [...byKey.values()]
+    .map((r) => ({ ...r, ...originState(r.finding) }))
+    .sort((a, b) => ORIGIN_FILTERS.indexOf(a.filter) - ORIGIN_FILTERS.indexOf(b.filter) || a.resource.name.localeCompare(b.resource.name))
+}
+
+function endpointLines(row) {
+  if (row.endpoints.length) return row.endpoints.map((e) => `${e.url} · ${ORIGIN_FILTER_INFO[e.filter]?.label || e.filter} · TCP ${e.tcp} · ${e.http}`)
+  if (row.legacy) return [...row.finding.evidence, 'Scanned before the HTTP test: scan again to tell a Layer 7 filter from an open origin.']
+  return row.finding.evidence.length ? row.finding.evidence : [row.finding.detail || '—']
+}
+
+/** Origins grouped by how they filter access from outside Azion: donut, legend and one row per origin. */
+export function originSection(rows) {
+  const count = (k) => rows.filter((r) => r.filter === k).length
+  const order = ['l3', 'l7', 'open', 'inconclusive']
+  const parts = order.map((k) => ({ label: ORIGIN_FILTER_INFO[k].label, value: count(k), cls: ORIGIN_FILTER_INFO[k].cls }))
+  return el('div', { class: 'origins' }, [
+    el('p', { class: 'score-note', text: 'Each origin endpoint is opened from public check-host.net nodes outside Azion, over TCP and over HTTP. Layer 3 filter: every node had the connection refused or dropped. Layer 7 filter: the connection is accepted and every HTTP answer is 403 Forbidden. Open: any other HTTP status. An origin with several endpoints takes the weakest result.' }),
+    el('div', { class: 'donut-row' }, [
+      donut(parts, { center: String(rows.length), caption: rows.length === 1 ? 'origin' : 'origins' }),
+      el('div', { class: 'legend legend--column' }, order.map((k) => el('span', { class: 'legend__item', title: ORIGIN_FILTER_INFO[k].note }, [el('span', { class: `dot ${ORIGIN_FILTER_INFO[k].cls}` }), el('span', { class: 'legend__count', text: String(count(k)) }), el('span', { class: 'legend__label', text: `${ORIGIN_FILTER_INFO[k].label}: ${ORIGIN_FILTER_INFO[k].note}` })]))),
+    ]),
+    el('div', { class: 'azc-table-wrap' }, el('table', { class: 'azc-table' }, [
+      el('thead', {}, el('tr', {}, ['Origin', 'Filter', 'Workloads', 'From outside Azion'].map((h) => el('th', { text: h })))),
+      el('tbody', {}, rows.map((r) => {
+        const info = ORIGIN_FILTER_INFO[r.filter] || ORIGIN_FILTER_INFO.inconclusive
+        return el('tr', {}, [
+          el('td', {}, [el('strong', { text: r.resource.name }), el('div', { class: 'azc-meta', text: r.resource.type === 'connector' ? `Connector #${r.resource.id}` : `Origin ${r.resource.id} (API v3)` })]),
+          el('td', {}, badge(info.label, info.tone, info.note)),
+          el('td', { text: r.workloads.join(', ') }),
+          el('td', {}, el('ul', { class: 'finding__evidence' }, endpointLines(r).map((line) => el('li', { class: 'azc-mono', text: line })))),
+        ])
+      })),
+    ])),
+  ])
+}
+
 const surfaceState = (dns) => (dns?.state === 'other' || dns?.state === 'private' ? 'other' : dns?.state === 'a' ? 'a' : dns?.state === 'azion' ? 'azion' : 'gone')
 
 /**

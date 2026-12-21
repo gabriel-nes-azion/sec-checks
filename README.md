@@ -170,16 +170,28 @@ For each address and scheme allowed by the transport policy, `POST /api/probe` r
 | Test | From | Expected |
 |---|---|---|
 | Direct | the Function, on Azion infrastructure (`fetch`, 6 s timeout) | any HTTP answer or TLS error |
-| External | 4 public check-host.net nodes (`check-tcp`) | connection refused or timed out |
+| External TCP | 4 public check-host.net nodes (`check-tcp`) | connection refused or timed out |
+| External HTTP | 4 public check-host.net nodes (`check-http`, the endpoint URL, certificates not verified) | no answer, or 403 at most |
 
 | Direct | External | Result |
 |---|---|---|
-| any | open on any node | `ORG-REACH` fails, critical |
+| any | open on any node, or an HTTP status from any node | `ORG-REACH` fails, critical |
 | reachable | closed on every node | pass |
 | unreachable | closed | inconclusive, origin may be down |
 | any | error or unfinished | inconclusive |
 
-The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external test sends origin hosts and ports to check-host.net. Users turn it off with the "External checks" checkbox.
+Each endpoint also gets a filter, saved in the `ORG-REACH` finding (`data.filter`, `data.endpoints`) and shown in the report:
+
+| Filter | When |
+|---|---|
+| Layer 3 | TCP refused or dropped on every node, and the origin answers from Azion |
+| Layer 7 | Every HTTP answer from outside is 403 Forbidden |
+| Open | Any other HTTP status from outside, or the port accepts connections and no node got an HTTP answer |
+| Inconclusive | External checks off, a check-host.net check that failed or did not finish, or an origin that does not answer from Azion either |
+
+An origin with several endpoints takes the weakest one (open, inconclusive, Layer 7, Layer 3). Scans saved before the HTTP test show a passed origin as Layer 3 and a failed one as inconclusive until the next scan.
+
+The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external tests send origin hosts, ports and URLs to check-host.net. Users turn it off with the "External checks" checkbox.
 
 ## API
 
@@ -188,13 +200,13 @@ The Function never probes a URL sent by the browser: it receives a connector id 
 | `POST /api/auth/*`, `GET /api/auth/session` | Kit session handler |
 | `* /api/azion/*` | Azion API v4 as the signed-in user |
 | `* /api/azion-v3/*` | Azion API v3 (`api.azionapi.net`) as the signed-in user, used for origins |
-| `POST /api/probe` | Body `{ kind: "connector", id }` or `{ kind: "origin", applicationId, originKey }`, plus `external: false` to skip check-host.net. Returns `{ name, skipped, targets: [{ url, direct, external: { requestId, nodes } }] }` |
+| `POST /api/probe` | Body `{ kind: "connector", id }` or `{ kind: "origin", applicationId, originKey }`, plus `external: false` to skip check-host.net. Returns `{ name, skipped, targets: [{ url, direct, external: { requestId, nodes }, http: { requestId, nodes } }] }` |
 | `GET /api/switch-account/status` | `{ available, types, current: { id, name, clientId, type, parentId }, reason? }`. Available only for Console sessions (`azsid`) whose user can read a Console account list |
 | `GET /api/switch-account/accounts?type=&q=&page=` | Accounts the user can enter. `type` is `clients`, `groups`, `resellers` or `brands`. Returns `{ results: [{ id, name, clientId, type, parentId }], count, page, pageSize }` |
 | `GET /api/switch-account/nested?page=` | Accounts nested under the current account, same shape |
 | `POST /api/switch-account/switch` | Body `{ id }`. Same-origin JSON only. Switches the Console session and keeps the last `azsid` Console sets. Returns `{ switched, id }` |
 | `POST /api/site-check` | Body `{ workloadId, dns }`. `dns: false` skips dns.google. Returns `{ domains: [{ host, dns: { state, target } \| null, http: { status, headers } \| { status: 0, tls, reason } }], skipped }` |
-| `GET /api/probe/external?id=` | Polls a check-host.net request. Returns `{ done, nodes: [{ node, state: open\|closed\|pending, detail }] }` |
+| `GET /api/probe/external?id=&kind=` | Polls a check-host.net request. `kind` is `tcp` (default) or `http`. Returns `{ done, nodes: [{ node, state, status?, detail }] }`: `open`, `closed` or `pending` for TCP, `answered` (with `status`), `closed`, `error` or `pending` for HTTP |
 
 ## Switch account
 
@@ -226,7 +238,7 @@ While a scan runs, a progress panel above the table lists each workload (queued,
 
 ## Report
 
-The Report tab (also in the drawer and the user menu) opens the report at `#report`, in the page. It covers the selected workloads, the drawer workload, or every scanned workload when none is selected. It shows the executive summary (score gauge, open risks by severity, "Fix first", risks by control, average score over time, domain table) and, per workload, control tiles, score evolution, changes since the previous scan, open risks with recommendations, inconclusive checks, passed controls and checks not applicable to static content. "Print" uses the browser print dialog with the light theme.
+The Report tab (also in the drawer and the user menu) opens the report at `#report`, in the page. It covers the selected workloads, the drawer workload, or every scanned workload when none is selected. It shows the executive summary (score gauge, open risks by severity, "Fix first", risks by control, average score over time, domain table, origins by filter: Layer 3, Layer 7, open or inconclusive, each origin once with its workloads and what every endpoint answered from outside Azion) and, per workload, control tiles, score evolution, changes since the previous scan, open risks with recommendations, inconclusive checks, passed controls and checks not applicable to static content. "Print" uses the browser print dialog with the light theme.
 
 ## Deploy
 

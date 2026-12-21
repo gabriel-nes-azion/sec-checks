@@ -91,10 +91,10 @@ async function directProbe(target) {
   }
 }
 
-async function startExternal(target) {
-  const host = target.host.includes(':') ? `[${target.host}]:${target.port}` : `${target.host}:${target.port}`
+async function startExternal(target, kind = 'tcp') {
+  const host = kind === 'http' ? urlFor(target) : target.host.includes(':') ? `[${target.host}]:${target.port}` : `${target.host}:${target.port}`
   try {
-    const res = await fetch(`${CHECK_HOST}/check-tcp?host=${encodeURIComponent(host)}&max_nodes=${EXTERNAL_NODES}`, { headers: { accept: 'application/json' } })
+    const res = await fetch(`${CHECK_HOST}/check-${kind}?host=${encodeURIComponent(host)}&max_nodes=${EXTERNAL_NODES}`, { headers: { accept: 'application/json' } })
     if (!res.ok) return { error: `check-host.net returned ${res.status}` }
     const body = await res.json()
     if (!body?.request_id) return { error: body?.error || 'check-host.net did not start the check' }
@@ -105,18 +105,35 @@ async function startExternal(target) {
   }
 }
 
-async function externalResult(requestId) {
-  const res = await fetch(`${CHECK_HOST}/check-result/${requestId}`, { headers: { accept: 'application/json' } })
-  if (!res.ok) return { error: `check-host.net returned ${res.status}` }
-  const body = (await res.json()) || {}
-  const nodes = Object.entries(body).map(([node, result]) => {
+const CONNECTION_FAILED = /refused|timed? ?out|unreachable|no route/i
+
+function tcpNode(node, first) {
+  if (first?.error) return { node, state: 'closed', detail: first.error }
+  if (first?.time != null) return { node, state: 'open', detail: `${Math.round(first.time * 1000)} ms` }
+  return { node, state: 'closed', detail: 'no answer' }
+}
+
+// check-http answers [ok, seconds, message, status code or null, address] per node, and never verifies certificates.
+function httpNode(node, first) {
+  if (!Array.isArray(first)) return { node, state: 'error', detail: 'no answer' }
+  const [, , message, code] = first
+  if (code != null && /^\d{3}$/.test(String(code))) return { node, state: 'answered', status: Number(code), detail: String(message || '') }
+  return { node, state: CONNECTION_FAILED.test(message || '') ? 'closed' : 'error', detail: String(message || 'no answer') }
+}
+
+export function parseExternalResult(body, kind = 'tcp') {
+  const nodes = Object.entries(body || {}).map(([node, result]) => {
     if (result == null) return { node, state: 'pending' }
     const first = Array.isArray(result) ? result[0] : result
-    if (first?.error) return { node, state: 'closed', detail: first.error }
-    if (first?.time != null) return { node, state: 'open', detail: `${Math.round(first.time * 1000)} ms` }
-    return { node, state: 'closed', detail: 'no answer' }
+    return kind === 'http' ? httpNode(node, first) : tcpNode(node, first)
   })
   return { done: nodes.length > 0 && nodes.every((n) => n.state !== 'pending'), nodes }
+}
+
+async function externalResult(requestId, kind) {
+  const res = await fetch(`${CHECK_HOST}/check-result/${requestId}`, { headers: { accept: 'application/json' } })
+  if (!res.ok) return { error: `check-host.net returned ${res.status}` }
+  return parseExternalResult(await res.json(), kind)
 }
 
 async function resolveTargets(input, headers) {
@@ -150,9 +167,11 @@ export function createProbe(auth, { prefix = '/api/probe' } = {}) {
 
     if (request.method === 'GET' && url.pathname === `${prefix}/external`) {
       const id = url.searchParams.get('id') || ''
+      const kind = url.searchParams.get('kind') || 'tcp'
       if (!/^[a-z0-9]{4,32}$/i.test(id)) return json({ error: 'invalid_id' }, 400)
+      if (kind !== 'tcp' && kind !== 'http') return json({ error: 'invalid_kind' }, 400)
       try {
-        return json(await externalResult(id))
+        return json(await externalResult(id, kind))
       } catch (error) {
         return json({ error: `check-host.net unreachable: ${error.message}` }, 502)
       }
@@ -171,8 +190,9 @@ export function createProbe(auth, { prefix = '/api/probe' } = {}) {
     const skipped = resolved.targets.length - targets.length
     const results = await Promise.all(
       targets.map(async (target) => {
-        const [direct, external] = await Promise.all([directProbe(target), input.external === false ? null : startExternal(target)])
-        return { ...target, url: urlFor(target), direct, external }
+        const outside = input.external !== false
+        const [direct, external, http] = await Promise.all([directProbe(target), outside ? startExternal(target, 'tcp') : null, outside ? startExternal(target, 'http') : null])
+        return { ...target, url: urlFor(target), direct, external, http }
       }),
     )
     return json({ name: resolved.name, skipped, targets: results })
