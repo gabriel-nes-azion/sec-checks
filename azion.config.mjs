@@ -11,7 +11,7 @@ export default defineConfig({
   storage: [
     {
       name: BUCKET,
-      prefix: '20261203100505',
+      prefix: '20261221144452',
       dir: './public',
       workloadsAccess: 'read_only'
     }
@@ -21,7 +21,7 @@ export default defineConfig({
       name: CONNECTOR,
       active: true,
       type: 'storage',
-      attributes: { bucket: BUCKET, prefix: '20261203100505' }
+      attributes: { bucket: BUCKET, prefix: '20261221144452' }
     }
   ],
   functions: [{ name: FUNCTION, path: './functions/main.js' }],
