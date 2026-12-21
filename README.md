@@ -76,7 +76,7 @@ Charts are inline SVG and CSS on the kit tokens (`--status-*`, `--surface-*`, `-
 | `WAF-NONE` | critical | No active rule applies a WAF | firewall rules |
 | `WAF-MODE` | critical | A rule applies the WAF in a mode other than `blocking` | firewall rules |
 | `WAF-SCOPE` | medium | No WAF rule matches every path (excluding only static extensions still counts as every path) | firewall rules |
-| `WAF-EXC-COUNT` | medium at 10, high at 25 | Active WAF exceptions | WAF exceptions |
+| `WAF-EXC-COUNT` | medium at 100, high at 200 | Active WAF exceptions | WAF exceptions |
 | `WAF-EXC-BROAD` | high | Exception for every rule (`rule_id` 0) or every path without conditions | WAF exceptions |
 | `WAF-SENS` | medium | Threat family at `lowest` sensitivity | WAF thresholds |
 | `FW-ORDER-ALL` | critical | An active Deny, Drop or custom response rule matches every request (no criteria, or only every path) | firewall rules |
@@ -163,7 +163,7 @@ The Function receives only a workload id, reads the workload with the caller's c
 
 ## Origin probe
 
-Origins come from the `set_connector` behaviors of the application request rules (v4 connectors). Every application is also checked for v3 origins (`/v3/edge_applications/{id}/origins`), which is where v3 accounts keep them. Storage, live ingest, object storage and Azion-hosted addresses are skipped.
+Origins come from the `set_connector` behaviors of the application request rules (v4 connectors). Every application is also checked for v3 origins (`/v3/edge_applications/{id}/origins`), which is where v3 accounts keep them. Storage, live ingest, object storage and addresses served by the Azion edge (`*.azionedge.net`, `*.azion.app`, `*.azioncdn.net`) are skipped. Servers under `azion.net` are probed like any origin.
 
 For each address and scheme allowed by the transport policy, `POST /api/probe` runs two tests:
 
@@ -171,7 +171,7 @@ For each address and scheme allowed by the transport policy, `POST /api/probe` r
 |---|---|---|
 | Direct | the Function, on Azion infrastructure (`fetch`, 6 s timeout) | any HTTP answer or TLS error |
 | External TCP | 4 public check-host.net nodes (`check-tcp`) | connection refused or timed out |
-| External HTTP | 4 public check-host.net nodes (`check-http`, the endpoint URL, certificates not verified) | no answer, or 403 at most |
+| External HTTP | 3 public Globalping probes, `GET /` on the address with the Host header Azion sends (certificates not verified) | no answer, or 403 at most |
 
 | Direct | External | Result |
 |---|---|---|
@@ -179,6 +179,12 @@ For each address and scheme allowed by the transport policy, `POST /api/probe` r
 | reachable | closed on every node | pass |
 | unreachable | closed | inconclusive, origin may be down |
 | any | error or unfinished | inconclusive |
+
+The HTTP test is the request Azion makes to the origin, so a virtual host answers as it does for Azion. The Host header is the connector's `connection_options.host` (v4) or the origin's `host_header` (v3). When it is a variable such as `${host}`, the origin gets the domain the client asked for, so the test uses the workload's first own domain (the default Azion domain only when there is no other) and runs once per workload. With no Host set, the address is the Host. Each endpoint carries the command that repeats the test from any machine, for example:
+
+```sh
+curl -sv 'https://k8s-mia-prod-clients.azion.net:443/' -H 'Host: edge-api.azion.net'
+```
 
 Each endpoint also gets a filter, saved in the `ORG-REACH` finding (`data.filter`, `data.endpoints`) and shown in the report:
 
@@ -191,7 +197,7 @@ Each endpoint also gets a filter, saved in the `ORG-REACH` finding (`data.filter
 
 An origin with several endpoints takes the weakest one (open, inconclusive, Layer 7, Layer 3). Scans saved before the HTTP test show a passed origin as Layer 3 and a failed one as inconclusive until the next scan.
 
-The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external tests send origin hosts, ports and URLs to check-host.net. Users turn it off with the "External checks" checkbox.
+The Function never probes a URL sent by the browser: it receives a connector id or an application id and origin key, reads the resource with the caller's credentials and probes only its addresses. The external tests send origin hosts and ports to check-host.net, and origin addresses, ports and Host headers to Globalping (`api.globalping.io`, 250 tests an hour without an account). Users turn it off with the "External checks" checkbox.
 
 ## API
 
@@ -200,13 +206,13 @@ The Function never probes a URL sent by the browser: it receives a connector id 
 | `POST /api/auth/*`, `GET /api/auth/session` | Kit session handler |
 | `* /api/azion/*` | Azion API v4 as the signed-in user |
 | `* /api/azion-v3/*` | Azion API v3 (`api.azionapi.net`) as the signed-in user, used for origins |
-| `POST /api/probe` | Body `{ kind: "connector", id }` or `{ kind: "origin", applicationId, originKey }`, plus `external: false` to skip check-host.net. Returns `{ name, skipped, targets: [{ url, direct, external: { requestId, nodes }, http: { requestId, nodes } }] }` |
+| `POST /api/probe` | Body `{ kind: "connector", id }` or `{ kind: "origin", applicationId, originKey }`, plus `workloadId` to resolve a forwarded Host and `external: false` to skip check-host.net and Globalping. Returns `{ name, skipped, targets: [{ url, hostHeader, hostForwarded?, direct, external: { requestId, nodes }, http: { requestId, nodes } }] }` |
 | `GET /api/switch-account/status` | `{ available, types, current: { id, name, clientId, type, parentId }, reason? }`. Available only for Console sessions (`azsid`) whose user can read a Console account list |
 | `GET /api/switch-account/accounts?type=&q=&page=` | Accounts the user can enter. `type` is `clients`, `groups`, `resellers` or `brands`. Returns `{ results: [{ id, name, clientId, type, parentId }], count, page, pageSize }` |
 | `GET /api/switch-account/nested?page=` | Accounts nested under the current account, same shape |
 | `POST /api/switch-account/switch` | Body `{ id }`. Same-origin JSON only. Switches the Console session and keeps the last `azsid` Console sets. Returns `{ switched, id }` |
 | `POST /api/site-check` | Body `{ workloadId, dns }`. `dns: false` skips dns.google. Returns `{ domains: [{ host, dns: { state, target } \| null, http: { status, headers } \| { status: 0, tls, reason } }], skipped }` |
-| `GET /api/probe/external?id=&kind=` | Polls a check-host.net request. `kind` is `tcp` (default) or `http`. Returns `{ done, nodes: [{ node, state, status?, detail }] }`: `open`, `closed` or `pending` for TCP, `answered` (with `status`), `closed`, `error` or `pending` for HTTP |
+| `GET /api/probe/external?id=&kind=` | Polls a check-host.net TCP check (`kind=tcp`, default) or a Globalping HTTP measurement (`kind=http`). Returns `{ done, nodes: [{ node, state, status?, detail }] }`: `open`, `closed` or `pending` for TCP, `answered` (with `status`), `closed`, `error` or `pending` for HTTP |
 
 ## Switch account
 

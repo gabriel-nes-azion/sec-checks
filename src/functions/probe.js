@@ -1,9 +1,14 @@
+import { workloadHosts } from './site-check.js'
+
 const AZION_V4 = 'https://api.azion.com/v4'
 const AZION_V3 = 'https://api.azionapi.net'
 const CHECK_HOST = 'https://check-host.net'
+const GLOBALPING = 'https://api.globalping.io/v1'
 const DIRECT_TIMEOUT_MS = 6000
 const EXTERNAL_NODES = 4
-const AZION_HOSTS = /(\.azionedge\.net|\.azion\.app|\.azion\.net|\.azioncdn\.net)$/i
+const HTTP_NODES = 3
+const AZION_HOSTS = /(\.azionedge\.net|\.azion\.app|\.azioncdn\.net)$/i
+const HOSTNAME = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -34,33 +39,58 @@ function schemesFor(policy) {
   return ['https', 'http']
 }
 
+/**
+ * The Host header Azion sends to the origin: a fixed name, 'forward' when it is a variable such as ${host} (the
+ * domain the client asked for), or null when none is set and the address itself is the Host.
+ */
+export function hostHeaderOf(value) {
+  const v = String(value ?? '').trim().toLowerCase()
+  if (!v) return null
+  if (v.includes('${')) return 'forward'
+  return HOSTNAME.test(v) ? v : null
+}
+
 /** Builds probe targets from a v4 connector, so the Function only probes addresses the caller owns. */
-function connectorTargets(connector) {
+export function connectorTargets(connector) {
   if (connector?.type !== 'http' && connector?.type !== 'live_ingest') return []
   const attributes = connector.attributes || {}
   const schemes = schemesFor(attributes.connection_options?.transport_policy)
+  const hostHeader = hostHeaderOf(attributes.connection_options?.host)
   const targets = []
   for (const entry of attributes.addresses || []) {
     if (entry.active === false) continue
     const { host, port } = splitHostPort(entry.address)
     for (const scheme of schemes) {
       const fallback = scheme === 'https' ? entry.https_port || 443 : entry.http_port || 80
-      targets.push({ host, scheme, port: port || fallback })
+      targets.push({ host, scheme, port: port || fallback, hostHeader })
     }
   }
   return targets
 }
 
-function originTargets(origin) {
+export function originTargets(origin) {
   if (origin?.origin_type && !['single_origin', 'load_balancer'].includes(origin.origin_type)) return []
   const schemes = schemesFor(origin.origin_protocol_policy)
+  const hostHeader = hostHeaderOf(origin.host_header)
   const targets = []
   for (const entry of origin.addresses || []) {
     if (entry.is_active === false) continue
     const { host, port } = splitHostPort(entry.address)
-    for (const scheme of schemes) targets.push({ host, scheme, port: port || (scheme === 'https' ? 443 : 80) })
+    for (const scheme of schemes) targets.push({ host, scheme, port: port || (scheme === 'https' ? 443 : 80), hostHeader })
   }
   return targets
+}
+
+// A forwarded Host is one of the workload's own domains, the default Azion domain only when it has none.
+async function workloadHost(workloadId, headers) {
+  if (!/^\d{1,20}$/.test(String(workloadId ?? ''))) return null
+  try {
+    const workload = await azionGet(`${AZION_V4}/workspace/workloads/${workloadId}`, headers)
+    const names = workloadHosts(workload)
+    return names.find((n) => !AZION_HOSTS.test(n)) || names[0] || null
+  } catch {
+    return null
+  }
 }
 
 function urlFor({ host, scheme, port }) {
@@ -91,10 +121,10 @@ async function directProbe(target) {
   }
 }
 
-async function startExternal(target, kind = 'tcp') {
-  const host = kind === 'http' ? urlFor(target) : target.host.includes(':') ? `[${target.host}]:${target.port}` : `${target.host}:${target.port}`
+async function startExternal(target) {
+  const host = target.host.includes(':') ? `[${target.host}]:${target.port}` : `${target.host}:${target.port}`
   try {
-    const res = await fetch(`${CHECK_HOST}/check-${kind}?host=${encodeURIComponent(host)}&max_nodes=${EXTERNAL_NODES}`, { headers: { accept: 'application/json' } })
+    const res = await fetch(`${CHECK_HOST}/check-tcp?host=${encodeURIComponent(host)}&max_nodes=${EXTERNAL_NODES}`, { headers: { accept: 'application/json' } })
     if (!res.ok) return { error: `check-host.net returned ${res.status}` }
     const body = await res.json()
     if (!body?.request_id) return { error: body?.error || 'check-host.net did not start the check' }
@@ -113,33 +143,62 @@ function tcpNode(node, first) {
   return { node, state: 'closed', detail: 'no answer' }
 }
 
-// check-http answers [ok, seconds, message, status code or null, address] per node, and never verifies certificates.
-function httpNode(node, first) {
-  if (!Array.isArray(first)) return { node, state: 'error', detail: 'no answer' }
-  const [, , message, code] = first
-  if (code != null && /^\d{3}$/.test(String(code))) return { node, state: 'answered', status: Number(code), detail: String(message || '') }
-  return { node, state: CONNECTION_FAILED.test(message || '') ? 'closed' : 'error', detail: String(message || 'no answer') }
-}
-
-export function parseExternalResult(body, kind = 'tcp') {
+export function parseExternalResult(body) {
   const nodes = Object.entries(body || {}).map(([node, result]) => {
     if (result == null) return { node, state: 'pending' }
-    const first = Array.isArray(result) ? result[0] : result
-    return kind === 'http' ? httpNode(node, first) : tcpNode(node, first)
+    return tcpNode(node, Array.isArray(result) ? result[0] : result)
   })
   return { done: nodes.length > 0 && nodes.every((n) => n.state !== 'pending'), nodes }
 }
 
+/** Starts a Globalping HTTP measurement on the address with the Host header Azion sends, as curl -H 'Host: …' does. */
+async function startHttp(target) {
+  const request = { method: 'GET', path: '/', ...(target.hostHeader ? { host: target.hostHeader } : {}) }
+  const body = { type: 'http', target: target.host, limit: HTTP_NODES, measurementOptions: { protocol: target.scheme.toUpperCase(), port: target.port, request } }
+  try {
+    const res = await fetch(`${GLOBALPING}/measurements`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': 'sec-checks/1' },
+      body: JSON.stringify(body),
+    })
+    const out = await res.json().catch(() => ({}))
+    if (res.ok && out?.id) return { requestId: out.id, nodes: {} }
+    const reason = out?.error?.params ? Object.values(out.error.params).join(', ') : out?.error?.message
+    return { error: `Globalping ${reason || `returned ${res.status}`}` }
+  } catch (error) {
+    return { error: `Globalping unreachable: ${error.message}` }
+  }
+}
+
+// Globalping reports each probe as in-progress, finished with a status code, or failed with a message.
+export function parseGlobalping(body) {
+  const nodes = (body?.results || []).map((r, i) => {
+    const p = r?.probe || {}
+    const node = [p.city, p.country].filter(Boolean).join(', ') || `probe ${i + 1}`
+    const result = r?.result || {}
+    if (result.status === 'in-progress') return { node, state: 'pending' }
+    if (result.statusCode) return { node, state: 'answered', status: Number(result.statusCode), detail: String(result.statusCodeName || '') }
+    const message = String(result.rawOutput || result.status || 'no answer').split('\n')[0].slice(0, 160)
+    return { node, state: CONNECTION_FAILED.test(message) ? 'closed' : 'error', detail: message }
+  })
+  return { done: body?.status !== 'in-progress' && nodes.every((n) => n.state !== 'pending'), nodes }
+}
+
 async function externalResult(requestId, kind) {
+  if (kind === 'http') {
+    const res = await fetch(`${GLOBALPING}/measurements/${requestId}`, { headers: { accept: 'application/json', 'user-agent': 'sec-checks/1' } })
+    if (!res.ok) return { error: `Globalping returned ${res.status}` }
+    return parseGlobalping(await res.json())
+  }
   const res = await fetch(`${CHECK_HOST}/check-result/${requestId}`, { headers: { accept: 'application/json' } })
   if (!res.ok) return { error: `check-host.net returned ${res.status}` }
-  return parseExternalResult(await res.json(), kind)
+  return parseExternalResult(await res.json())
 }
 
 async function resolveTargets(input, headers) {
   if (input.kind === 'connector') {
     const connector = await azionGet(`${AZION_V4}/workspace/connectors/${encodeURIComponent(input.id)}`, headers)
-    return { name: connector?.name, targets: connectorTargets(connector) }
+    return withHost({ name: connector?.name, targets: connectorTargets(connector) }, input, headers)
   }
   if (input.kind === 'origin') {
     const origin = await azionGet(
@@ -147,9 +206,16 @@ async function resolveTargets(input, headers) {
       headers,
       'application/json; version=3',
     )
-    return { name: origin?.name, targets: originTargets(origin) }
+    return withHost({ name: origin?.name, targets: originTargets(origin) }, input, headers)
   }
   throw Object.assign(new Error('kind must be connector or origin'), { status: 400 })
+}
+
+async function withHost(resolved, input, headers) {
+  if (!resolved.targets.some((t) => t.hostHeader === 'forward')) return resolved
+  const host = await workloadHost(input.workloadId, headers)
+  for (const t of resolved.targets) if (t.hostHeader === 'forward') Object.assign(t, { hostHeader: host, hostForwarded: true })
+  return resolved
 }
 
 /** Handles /api/probe routes for a signed-in caller, or returns null for other paths. */
@@ -191,7 +257,7 @@ export function createProbe(auth, { prefix = '/api/probe' } = {}) {
     const results = await Promise.all(
       targets.map(async (target) => {
         const outside = input.external !== false
-        const [direct, external, http] = await Promise.all([directProbe(target), outside ? startExternal(target, 'tcp') : null, outside ? startExternal(target, 'http') : null])
+        const [direct, external, http] = await Promise.all([directProbe(target), outside ? startExternal(target) : null, outside ? startHttp(target) : null])
         return { ...target, url: urlFor(target), direct, external, http }
       }),
     )

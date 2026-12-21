@@ -600,7 +600,12 @@ export function originRows(saved) {
 }
 
 function endpointLines(row) {
-  if (row.endpoints.length) return row.endpoints.map((e) => `${e.url} · ${ORIGIN_FILTER_INFO[e.filter]?.label || e.filter} · TCP ${e.tcp} · ${e.http}`)
+  if (row.endpoints.length) {
+    return row.endpoints.flatMap((e) => [
+      `${e.url}${e.hostHeader ? ` · Host ${e.hostHeader}${e.hostForwarded ? ' (workload domain)' : ''}` : ''} · ${ORIGIN_FILTER_INFO[e.filter]?.label || e.filter} · TCP ${e.tcp} · ${e.http}`,
+      ...(e.curl ? [e.curl] : []),
+    ])
+  }
   if (row.legacy) return [...row.finding.evidence, 'Scanned before the HTTP test: scan again to tell a Layer 7 filter from an open origin.']
   return row.finding.evidence.length ? row.finding.evidence : [row.finding.detail || '—']
 }
@@ -611,7 +616,7 @@ export function originSection(rows) {
   const order = ['l3', 'l7', 'open', 'inconclusive']
   const parts = order.map((k) => ({ label: ORIGIN_FILTER_INFO[k].label, value: count(k), cls: ORIGIN_FILTER_INFO[k].cls }))
   return el('div', { class: 'origins' }, [
-    el('p', { class: 'score-note', text: 'Each origin endpoint is opened from public check-host.net nodes outside Azion, over TCP and over HTTP. Layer 3 filter: every node had the connection refused or dropped. Layer 7 filter: the connection is accepted and every HTTP answer is 403 Forbidden. Open: any other HTTP status. An origin with several endpoints takes the weakest result.' }),
+    el('p', { class: 'score-note', text: 'Each origin endpoint is opened from public nodes outside Azion: over TCP from check-host.net, and over HTTP from Globalping with the Host header Azion sends to the origin (the connector host, or a workload domain when the connector forwards the client host), as the curl under each endpoint does. Layer 3 filter: every node had the connection refused or dropped. Layer 7 filter: the connection is accepted and every HTTP answer is 403 Forbidden. Open: any other HTTP status. An origin with several endpoints takes the weakest result.' }),
     el('div', { class: 'donut-row' }, [
       donut(parts, { center: String(rows.length), caption: rows.length === 1 ? 'origin' : 'origins' }),
       el('div', { class: 'legend legend--column' }, order.map((k) => el('span', { class: 'legend__item', title: ORIGIN_FILTER_INFO[k].note }, [el('span', { class: `dot ${ORIGIN_FILTER_INFO[k].cls}` }), el('span', { class: 'legend__count', text: String(count(k)) }), el('span', { class: 'legend__label', text: `${ORIGIN_FILTER_INFO[k].label}: ${ORIGIN_FILTER_INFO[k].note}` })]))),

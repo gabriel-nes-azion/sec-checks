@@ -4,8 +4,8 @@ import { percent } from './format.js'
 export const SEVERITIES = ['critical', 'high', 'medium', 'low']
 export const WEIGHTS = { critical: 25, high: 10, medium: 5, low: 2 }
 
-const EXCEPTIONS_MEDIUM = 10
-const EXCEPTIONS_HIGH = 25
+const EXCEPTIONS_MEDIUM = 100
+const EXCEPTIONS_HIGH = 200
 const PROBE_POLLS = 8
 const PROBE_INTERVAL_MS = 2500
 // Traffic coverage: below MIN_TRAFFIC requests a share means little; FW_TRAFFIC_MIN leaves room for metric rounding.
@@ -668,9 +668,17 @@ function httpText(http, enabled) {
   if (!nodes.length || nodes.some((n) => n.state === 'pending')) return 'did not finish'
   const byStatus = new Map()
   for (const n of nodes) if (n.status) byStatus.set(n.status, (byStatus.get(n.status) || 0) + 1)
-  if (byStatus.size) return [...byStatus].map(([status, count]) => `HTTP ${status} on ${count}/${nodes.length} nodes`).join(', ')
+  if (byStatus.size) return [...byStatus].map(([status, count]) => `HTTP ${status} on ${count}/${nodes.length} probes`).join(', ')
   return `no HTTP answer (${[...new Set(nodes.map((n) => n.detail).filter(Boolean))].join(', ') || 'error'})`
 }
+
+/** The request the HTTP test sends, as a command anyone can run from outside Azion to see the same answer. */
+export function curlFor({ url, hostHeader }) {
+  return `curl -sv '${url}'${hostHeader ? ` -H 'Host: ${hostHeader}'` : ''}`
+}
+
+const hostNote = (t) => (t.hostHeader ? ` (Host ${t.hostHeader}${t.hostForwarded ? ', a workload domain' : ''})` : '')
+const forwardsHost = (value) => String(value || '').includes('${')
 
 /** How an origin filters access from outside Azion, worst first. */
 export const ORIGIN_FILTERS = ['open', 'inconclusive', 'l7', 'l3']
@@ -724,7 +732,7 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
   }
 
   async function runProbe(input, log) {
-    log(external ? 'Connecting from Azion and starting check-host.net TCP and HTTP checks' : 'Connecting from Azion (external probe disabled)', 'start')
+    log(external ? 'Connecting from Azion, starting check-host.net TCP checks and Globalping HTTP requests with the Host header Azion sends' : 'Connecting from Azion (external probe disabled)', 'start')
     const started = await startProbe({ ...input, external })
     const targets = started.targets || []
     if (started.skipped) log(`${started.skipped} Azion-hosted address skipped`, 'skipped')
@@ -747,11 +755,11 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
         }
         if (pending.length) {
           const answered = [target.external, target.http].map((check) => nodesOf(check).filter((n) => n.state !== 'pending').length)
-          log(`${target.url} from check-host.net: ${answered[0]}/${total} TCP and ${answered[1]}/${total} HTTP nodes answered`, key)
+          log(`${target.url}: ${answered[0]}/${total} check-host.net TCP nodes and ${answered[1]} Globalping probes answered`, key)
         }
       }
       log(`${target.url} TCP from check-host.net: ${externalText(target.external, external)}`, key)
-      log(`${target.url} HTTP from check-host.net: ${httpText(target.http, external)}`, httpKey)
+      log(`${target.url}${hostNote(target)} HTTP from Globalping: ${httpText(target.http, external)}`, httpKey)
     }
     return { ...started, targets }
   }
@@ -766,8 +774,8 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
       const closed = nodes.filter((n) => n.state === 'closed').length
       const filter = endpointFilter(t)
       const statuses = nodesOf(t.http).filter((n) => n.status).map((n) => n.status)
-      endpoints.push({ url: t.url, filter, statuses, tcp: externalText(t.external, external), http: httpText(t.http, external) })
-      evidence.push(`${t.url}: from Azion ${directText(t.direct)}, from check-host.net TCP ${externalText(t.external, external)}, HTTP ${httpText(t.http, external)}`)
+      endpoints.push({ url: t.url, hostHeader: t.hostHeader || null, hostForwarded: !!t.hostForwarded, filter, statuses, tcp: externalText(t.external, external), http: httpText(t.http, external), curl: curlFor(t) })
+      evidence.push(`${t.url}${hostNote(t)}: from Azion ${directText(t.direct)}, TCP from check-host.net ${externalText(t.external, external)}, HTTP from Globalping ${httpText(t.http, external)}. Reproduce: ${curlFor(t)}`)
       if (nodes.some((n) => n.state === 'open') || statuses.length) reachable++
       else if (nodes.length && closed === nodes.length && t.direct?.reachable) blocked++
     }
@@ -1064,13 +1072,19 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
           if (data.type === 'storage') return log(`${res.name}: storage connector, served by Azion`), null
           const shield = attrs.modules?.origin_shield
           const policy = attrs.connection_options?.transport_policy
-          log(`${res.name} (${data.type}): ${(attrs.addresses || []).map((a) => a.address).join(', ') || 'no address'} · Origin Shield ${shield?.enabled ? 'on' : 'off'} · transport ${policy || 'not set'}`)
+          log(`${res.name} (${data.type}): ${(attrs.addresses || []).map((a) => a.address).join(', ') || 'no address'} · Host ${attrs.connection_options?.host || 'not set'} · Origin Shield ${shield?.enabled ? 'on' : 'off'} · transport ${policy || 'not set'}`)
           findings.push(check(!shield?.enabled, 'ORG-SHIELD', res))
           if (shield?.enabled) findings.push(check(!shield.config?.origin_ip_acl?.enabled, 'ORG-ACL', res))
           findings.push(check(policy !== 'force_https', 'ORG-HTTP', res, { detail: `Transport policy: ${policy || 'not set'}.` }))
           return res
         })
-        if (c) await step(`Origin probe: ${c.name}`, async (log) => findings.push(probeVerdict(c, await probe(`c:${cid}`, { kind: 'connector', id: cid }, log))))
+        if (c) {
+          await step(`Origin probe: ${c.name}`, async (log) => {
+            const host = (await connector(cid))?.attributes?.connection_options?.host
+            const key = forwardsHost(host) ? `c:${cid}:w:${workload.id}` : `c:${cid}`
+            findings.push(probeVerdict(c, await probe(key, { kind: 'connector', id: cid, workloadId: workload.id }, log)))
+          })
+        }
       }
 
       const legacyOrigins = !connectorIds.length || behaviorsOf(appRules, 'set_origin').length > 0
@@ -1086,9 +1100,10 @@ export function createScanner({ external = true, isStatic = null, coverage = nul
       for (const origin of origins) {
         const res = { type: 'origin', id: `${appId}/${origin.origin_key || origin.origin_id}`, name: origin.name || `Origin #${origin.origin_id}` }
         await step(`Origin probe: ${res.name}`, async (log) => {
-          log(`${(origin.addresses || []).map((a) => a.address).join(', ')} · protocol policy ${origin.origin_protocol_policy || 'preserve'}`)
+          log(`${(origin.addresses || []).map((a) => a.address).join(', ')} · Host ${origin.host_header || 'not set'} · protocol policy ${origin.origin_protocol_policy || 'preserve'}`)
           findings.push(check(origin.origin_protocol_policy !== 'https', 'ORG-HTTP', res, { detail: `Origin protocol policy: ${origin.origin_protocol_policy || 'preserve'}.` }))
-          findings.push(probeVerdict(res, await probe(`o:${appId}:${origin.origin_key}`, { kind: 'origin', applicationId: appId, originKey: origin.origin_key }, log)))
+          const key = forwardsHost(origin.host_header) ? `o:${appId}:${origin.origin_key}:w:${workload.id}` : `o:${appId}:${origin.origin_key}`
+          findings.push(probeVerdict(res, await probe(key, { kind: 'origin', applicationId: appId, originKey: origin.origin_key, workloadId: workload.id }, log)))
         })
       }
     }

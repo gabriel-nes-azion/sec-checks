@@ -1,32 +1,52 @@
 import { test, describe, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCommunityAuth } from '../src/functions/community-auth.js'
-import { createProbe, parseExternalResult } from '../src/functions/probe.js'
-import { endpointFilter, originFilter } from '../public/checks.js'
+import { createProbe, parseExternalResult, parseGlobalping, hostHeaderOf, connectorTargets, originTargets } from '../src/functions/probe.js'
+import { endpointFilter, originFilter, curlFor } from '../public/checks.js'
 import { originRows } from '../public/views.js'
 
 const tcp = (...states) => ({ nodes: states.map((state, i) => ({ node: `n${i}`, state })) })
 const http = (...answers) => ({ nodes: answers.map((a, i) => (typeof a === 'number' ? { node: `n${i}`, state: 'answered', status: a } : { node: `n${i}`, state: a })) })
 const up = { reachable: true, status: 200 }
 
-test('parseExternalResult reads check-http answers with and without a status', () => {
-  const result = parseExternalResult(
-    {
-      a: [[0, 0.42, 'Forbidden', '403', '54.1.1.1']],
-      b: [[1, 0.03, 'Moved Permanently', '301', '1.1.1.1']],
-      c: [[0, 3.0, 'Connection timed out', null, null]],
-      d: [[0, 0.01, 'Connection refused', null, null]],
-      e: [[0, 0.2, 'SSL handshake failed', null, null]],
-      f: [null],
-      g: null,
-    },
-    'http',
-  )
+test('parseGlobalping reads answers with and without a status', () => {
+  const result = parseGlobalping({
+    status: 'in-progress',
+    results: [
+      { probe: { city: 'Miami', country: 'US' }, result: { status: 'finished', statusCode: 403, statusCodeName: 'Forbidden' } },
+      { probe: { city: 'Frankfurt', country: 'DE' }, result: { status: 'finished', statusCode: 200, statusCodeName: 'OK' } },
+      { probe: { city: 'Tokyo', country: 'JP' }, result: { status: 'failed', rawOutput: 'Request timed out while establishing the TCP connection.' } },
+      { probe: { country: 'BR' }, result: { status: 'failed', rawOutput: 'connect ECONNREFUSED 203.0.113.7:443' } },
+      { probe: {}, result: { status: 'failed', rawOutput: 'Client network socket disconnected before secure TLS connection was established' } },
+      { probe: { city: 'Paris', country: 'FR' }, result: { status: 'in-progress' } },
+    ],
+  })
   assert.equal(result.done, false)
   assert.deepEqual(
     result.nodes.map((n) => [n.node, n.state, n.status]),
-    [['a', 'answered', 403], ['b', 'answered', 301], ['c', 'closed', undefined], ['d', 'closed', undefined], ['e', 'error', undefined], ['f', 'error', undefined], ['g', 'pending', undefined]],
+    [['Miami, US', 'answered', 403], ['Frankfurt, DE', 'answered', 200], ['Tokyo, JP', 'closed', undefined], ['BR', 'closed', undefined], ['probe 5', 'error', undefined], ['Paris, FR', 'pending', undefined]],
   )
+  assert.equal(parseGlobalping({ status: 'finished', results: [{ probe: {}, result: { status: 'finished', statusCode: 301 } }] }).done, true)
+})
+
+test('hostHeaderOf keeps a fixed host, marks a variable one as forwarded, and drops anything else', () => {
+  assert.equal(hostHeaderOf('Edge-API.azion.net'), 'edge-api.azion.net')
+  assert.equal(hostHeaderOf('${host}'), 'forward')
+  assert.equal(hostHeaderOf(''), null)
+  assert.equal(hostHeaderOf(undefined), null)
+  assert.equal(hostHeaderOf("x' -H 'y"), null)
+})
+
+test('connector and v3 origin targets carry the Host header Azion sends', () => {
+  const connector = { type: 'http', attributes: { addresses: [{ address: 'k8s-mia-prod-clients.azion.net' }], connection_options: { host: 'edge-api.azion.net', transport_policy: 'force_https' } } }
+  assert.deepEqual(connectorTargets(connector), [{ host: 'k8s-mia-prod-clients.azion.net', scheme: 'https', port: 443, hostHeader: 'edge-api.azion.net' }])
+  const origin = { origin_type: 'single_origin', origin_protocol_policy: 'http', host_header: '${host}', addresses: [{ address: '203.0.113.7' }] }
+  assert.deepEqual(originTargets(origin), [{ host: '203.0.113.7', scheme: 'http', port: 80, hostHeader: 'forward' }])
+})
+
+test('curlFor reproduces the HTTP test', () => {
+  assert.equal(curlFor({ url: 'https://k8s-mia-prod-clients.azion.net:443/', hostHeader: 'edge-api.azion.net' }), "curl -sv 'https://k8s-mia-prod-clients.azion.net:443/' -H 'Host: edge-api.azion.net'")
+  assert.equal(curlFor({ url: 'http://203.0.113.7:80/', hostHeader: null }), "curl -sv 'http://203.0.113.7:80/'")
 })
 
 test('parseExternalResult keeps the check-tcp shape', () => {
@@ -103,19 +123,22 @@ describe('/api/probe', () => {
   const realFetch = globalThis.fetch
   let calls
   let handle
+  let connectorHost
 
   beforeEach(() => {
     calls = []
-    globalThis.fetch = async (input) => {
+    connectorHost = 'edge-api.azion.net'
+    globalThis.fetch = async (input, init = {}) => {
       const url = String(input)
-      calls.push(url)
+      calls.push({ url, init })
       if (url === 'https://api.azion.com/v4/workspace/connectors/5') {
-        return Response.json({ data: { id: 5, name: 'api-origin', type: 'http', attributes: { addresses: [{ address: '203.0.113.7' }], connection_options: { transport_policy: 'force_https' } } } })
+        return Response.json({ data: { id: 5, name: 'edge-api', type: 'http', attributes: { addresses: [{ address: 'k8s-mia-prod-clients.azion.net' }], connection_options: { host: connectorHost, transport_policy: 'force_https' } } } })
       }
-      if (url === 'https://203.0.113.7:443/') return new Response('', { status: 200 })
+      if (url === 'https://api.azion.com/v4/workspace/workloads/77') return Response.json({ data: { id: 77, domains: ['*.shop.example.com', 'shop.example.com'] } })
+      if (url === 'https://k8s-mia-prod-clients.azion.net:443/') return new Response('', { status: 200 })
       if (url.startsWith('https://check-host.net/check-tcp?')) return Response.json({ request_id: 'tcp1', nodes: { 'br1.node.check-host.net': ['br', 'Brazil', 'Sao Paulo'] } })
-      if (url.startsWith('https://check-host.net/check-http?')) return Response.json({ request_id: 'http1', nodes: { 'br1.node.check-host.net': ['br', 'Brazil', 'Sao Paulo'] } })
-      if (url === 'https://check-host.net/check-result/http1') return Response.json({ 'br1.node.check-host.net': [[0, 0.3, 'Forbidden', '403', '203.0.113.7']] })
+      if (url === 'https://api.globalping.io/v1/measurements' && init.method === 'POST') return Response.json({ id: 'gp1abc', probesCount: 3 }, { status: 202 })
+      if (url === 'https://api.globalping.io/v1/measurements/gp1abc') return Response.json({ status: 'finished', results: [{ probe: { city: 'Miami', country: 'US' }, result: { status: 'finished', statusCode: 403, statusCodeName: 'Forbidden' } }] })
       throw new Error(`unexpected upstream call: ${url}`)
     }
     handle = createProbe(createCommunityAuth({ userAgent: 'test/1' }))
@@ -123,29 +146,49 @@ describe('/api/probe', () => {
   afterEach(() => (globalThis.fetch = realFetch))
 
   const cookie = 'azc_pt=GOOD'
+  const start = (body) => handle(new Request(`${APP}/api/probe`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) }))
+  const globalpingBody = () => JSON.parse(calls.find((c) => c.url === 'https://api.globalping.io/v1/measurements').init.body)
 
-  test('starts the TCP and HTTP checks on the addresses of the connector only', async () => {
-    const res = await handle(new Request(`${APP}/api/probe`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ kind: 'connector', id: 5 }) }))
-    const body = await res.json()
-    assert.equal(body.targets.length, 1)
+  test('requests the connector address with the Host header the connector sets', async () => {
+    const body = await (await start({ kind: 'connector', id: 5 })).json()
+    assert.equal(body.skipped, 0)
+    assert.equal(body.targets[0].hostHeader, 'edge-api.azion.net')
     assert.equal(body.targets[0].external.requestId, 'tcp1')
-    assert.equal(body.targets[0].http.requestId, 'http1')
-    const httpCall = calls.find((u) => u.includes('/check-http?'))
-    assert.equal(new URL(httpCall).searchParams.get('host'), 'https://203.0.113.7:443/')
+    assert.equal(body.targets[0].http.requestId, 'gp1abc')
+    assert.deepEqual(globalpingBody(), {
+      type: 'http',
+      target: 'k8s-mia-prod-clients.azion.net',
+      limit: 3,
+      measurementOptions: { protocol: 'HTTPS', port: 443, request: { method: 'GET', path: '/', host: 'edge-api.azion.net' } },
+    })
+  })
+
+  test('a forwarded host uses a domain of the workload, read with the caller credentials', async () => {
+    connectorHost = '${host}'
+    const body = await (await start({ kind: 'connector', id: 5, workloadId: 77 })).json()
+    assert.equal(body.targets[0].hostHeader, 'shop.example.com')
+    assert.equal(body.targets[0].hostForwarded, true)
+    assert.equal(globalpingBody().measurementOptions.request.host, 'shop.example.com')
+  })
+
+  test('a forwarded host without a workload sends the address as Host', async () => {
+    connectorHost = '${host}'
+    const body = await (await start({ kind: 'connector', id: 5 })).json()
+    assert.equal(body.targets[0].hostHeader, null)
+    assert.equal(globalpingBody().measurementOptions.request.host, undefined)
   })
 
   test('external: false starts neither check', async () => {
-    const res = await handle(new Request(`${APP}/api/probe`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ kind: 'connector', id: 5, external: false }) }))
-    const body = await res.json()
+    const body = await (await start({ kind: 'connector', id: 5, external: false })).json()
     assert.equal(body.targets[0].external, null)
     assert.equal(body.targets[0].http, null)
-    assert.ok(!calls.some((u) => u.includes('check-host.net')))
+    assert.ok(!calls.some((c) => c.url.includes('check-host.net') || c.url.includes('globalping')))
   })
 
-  test('polls an HTTP check and rejects an unknown kind', async () => {
-    const ok = await (await handle(new Request(`${APP}/api/probe/external?id=http1&kind=http`, { headers: { cookie } }))).json()
-    assert.deepEqual(ok, { done: true, nodes: [{ node: 'br1.node.check-host.net', state: 'answered', status: 403, detail: 'Forbidden' }] })
-    const bad = await handle(new Request(`${APP}/api/probe/external?id=http1&kind=udp`, { headers: { cookie } }))
+  test('polls a Globalping measurement and rejects an unknown kind', async () => {
+    const ok = await (await handle(new Request(`${APP}/api/probe/external?id=gp1abc&kind=http`, { headers: { cookie } }))).json()
+    assert.deepEqual(ok, { done: true, nodes: [{ node: 'Miami, US', state: 'answered', status: 403, detail: 'Forbidden' }] })
+    const bad = await handle(new Request(`${APP}/api/probe/external?id=gp1abc&kind=udp`, { headers: { cookie } }))
     assert.equal(bad.status, 400)
   })
 })

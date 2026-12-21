@@ -393,7 +393,7 @@ function renderToolbar() {
   ])
   return el('div', { class: 'toolbar' }, [
     search,
-    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net to test access from outside Azion, and workload domains to dns.google to check where they point.' })]),
+    el('div', { class: 'azc-stack', style: 'gap: var(--space-1)' }, [probe, el('span', { class: 'toolbar__note', text: 'Sends origin hosts and ports to check-host.net, and origin addresses with their Host header to Globalping, to test access from outside Azion, and workload domains to dns.google to check where they point.' })]),
   ])
 }
 
